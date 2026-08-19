@@ -85,6 +85,14 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
 `);
 
+// Lightweight migrations (idempotent)
+for (const sql of [
+  "ALTER TABLE agents ADD COLUMN model_alias TEXT DEFAULT ''",
+  "ALTER TABLE hops ADD COLUMN engine TEXT DEFAULT ''",
+]) {
+  try { db.exec(sql); } catch { /* column exists */ }
+}
+
 export const getSetting = (key, fallback = null) => {
   const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(key);
   return row ? row.value : fallback;

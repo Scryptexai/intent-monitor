@@ -21,6 +21,13 @@
     </div>
   </div>
   <div class="topbar-right">
+    <label class="mode-wrap">Engine
+      <select id="mode-select" title="auto: live bila kredensial/gateway tersedia · live: selalu real · sim: simulasi">
+        <option value="auto">AUTO</option>
+        <option value="live">LIVE</option>
+        <option value="sim">SIM</option>
+      </select>
+    </label>
     <button id="btn-refresh" class="btn btn-ghost">⟳ Refresh</button>
   </div>
 </header>
@@ -205,6 +212,8 @@
         <div class="modal-col">
           <h3>Thread <span class="dim">(recent hops)</span></h3>
           <div id="m-thread" class="m-thread"></div>
+          <h3>Logs <span class="dim">(event audit agent ini)</span></h3>
+          <div id="m-logs" class="m-thread"></div>
           <h3>System Prompt</h3>
           <textarea id="m-prompt" rows="7" spellcheck="false"></textarea>
           <button id="m-save-prompt" class="btn btn-sm">Save Prompt</button>

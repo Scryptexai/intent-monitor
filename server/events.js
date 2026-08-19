@@ -8,6 +8,7 @@ bus.setMaxListeners(100);
 const PERSISTED = new Set([
   'agent_status_change', 'delegation', 'api_limit_warning', 'error',
   'hop_update', 'thread_update', 'circuit_breaker', 'telegram',
+  'fallback', 'mode_change', 'company_sync',
 ]);
 
 const insertEvent = db.prepare('INSERT INTO events (event, data, ts) VALUES (?, ?, ?)');

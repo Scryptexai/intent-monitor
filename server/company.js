@@ -148,6 +148,7 @@ function registerGatewayProvider() {
     label: 'Hermes Local Gateway',
     baseUrl: gw?.base_url || 'http://127.0.0.1:20128/v1',
     auth: 'bearer',
+    keyless: true, // local gateway does not require an API key
     envKey: 'HERMES_GATEWAY_API_KEY',
     models: [...models].map(id => ({ id, kind: 'llm' })),
   };
@@ -192,13 +193,14 @@ export function adoptRoster() {
   }
 
   const insert = db.prepare(`
-    INSERT INTO agents (id, name, role, emoji, parent_id, sub_agents, provider, model_name,
+    INSERT INTO agents (id, name, role, emoji, parent_id, sub_agents, provider, model_name, model_alias,
                         base_url, api_key, temperature, max_tokens, system_prompt, status, last_active)
-    VALUES (?, ?, ?, ?, ?, ?, 'hermes', ?, '', '', 0.7, 4096, ?, 'idle', ?)
+    VALUES (?, ?, ?, ?, ?, ?, 'hermes', ?, ?, '', '', 0.7, 4096, ?, 'idle', ?)
     ON CONFLICT(id) DO UPDATE SET
       name = excluded.name, role = excluded.role, emoji = excluded.emoji,
       parent_id = excluded.parent_id, sub_agents = excluded.sub_agents,
-      model_name = excluded.model_name, system_prompt = excluded.system_prompt
+      model_name = excluded.model_name, model_alias = excluded.model_alias,
+      system_prompt = excluded.system_prompt
   `);
 
   const now = new Date().toISOString();
@@ -226,7 +228,7 @@ export function adoptRoster() {
       a.id, a.name || a.id, a.class || 'worker', emojiFor(a.id),
       a.reports_to && ids.has(a.reports_to) ? a.reports_to : null,
       JSON.stringify(children[a.id] || []),
-      model, prompt, now,
+      model, a.model_alias || '', prompt, now,
     );
   }
 
@@ -331,6 +333,45 @@ export function companyDoc() {
 }
 
 const safeJSON = (s) => { try { return JSON.parse(s); } catch { return null; } };
+
+/**
+ * Fallback chain for a semantic alias, following model-routing.yaml links:
+ * e.g. creative_writer → research_reasoner → fallback_reasoner.
+ * Returns concrete models (deduped), excluding the starting model.
+ */
+export function aliasFallbackModels(alias, startModel) {
+  const chain = [];
+  const seen = new Set([alias]);
+  let cur = parsed.routing?.aliases?.[alias];
+  while (cur?.fallback && !seen.has(cur.fallback)) {
+    seen.add(cur.fallback);
+    const next = parsed.routing?.aliases?.[cur.fallback];
+    if (next?.model && next.model !== 'none' && next.model !== startModel && !chain.includes(next.model)) {
+      chain.push(next.model);
+    }
+    cur = next;
+  }
+  // Last resort: gateway default model
+  const def = parsed.routing?.primary_gateway?.observed_default_model;
+  if (def && def !== startModel && !chain.includes(def)) chain.push(def);
+  return chain.slice(0, 3);
+}
+
+// ── Periodic auto-sync (keeps roster & state fresh from the repo) ───────────
+let syncTimer = null;
+export function startAutoSync(intervalSec = Number(process.env.COMPANY_SYNC_INTERVAL || 180)) {
+  if (syncTimer || !intervalSec) return;
+  let lastSha = JSON.parse(getSetting('company_sync', 'null'))?.commit?.sha || null;
+  syncTimer = setInterval(async () => {
+    try {
+      const head = await headCommit();
+      if (head?.sha && head.sha === lastSha) return; // nothing new
+      const meta = await syncCompany({ adopt: true });
+      lastSha = meta.commit?.sha || lastSha;
+    } catch (e) { log('debug', 'auto-sync skipped:', e.message); }
+  }, intervalSec * 1000);
+  log('info', `Company OS auto-sync every ${intervalSec}s (repo polling)`);
+}
 
 // Load any previously synced cache on boot
 loadParsed();

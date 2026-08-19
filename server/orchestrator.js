@@ -57,13 +57,13 @@ function serializeHop(h) {
     originalMessage: h.original_message, reconstructedMessage: h.reconstructed_message,
     response: h.response, context: JSON.parse(h.context || '{}'),
     status: h.status, error: h.error, stack: h.stack, recoverable: !!h.recoverable,
-    attempts: h.attempts, tokens: h.tokens,
+    attempts: h.attempts, tokens: h.tokens, engine: h.engine || '',
     createdAt: h.created_at, startedAt: h.started_at, finishedAt: h.finished_at,
   };
 }
 
 function updateHop(id, patch) {
-  const cols = { status: 'status', response: 'response', error: 'error', stack: 'stack', recoverable: 'recoverable', attempts: 'attempts', tokens: 'tokens', started_at: 'started_at', finished_at: 'finished_at' };
+  const cols = { status: 'status', response: 'response', error: 'error', stack: 'stack', recoverable: 'recoverable', attempts: 'attempts', tokens: 'tokens', engine: 'engine', started_at: 'started_at', finished_at: 'finished_at' };
   const sets = []; const vals = [];
   for (const [k, col] of Object.entries(cols)) if (patch[k] !== undefined) { sets.push(`${col} = ?`); vals.push(patch[k]); }
   vals.push(id);
@@ -179,7 +179,7 @@ async function processHop(agentId, { hopId, phase }) {
     bumpMetrics(agentId, { tokens: result.tokens, calls: 1 });
 
     if (phase === 'delegate' && result.delegations.length > 0) {
-      updateHop(hopId, { status: 'awaiting_children', response: result.reply, tokens: hop.tokens + result.tokens });
+      updateHop(hopId, { status: 'awaiting_children', response: result.reply, tokens: hop.tokens + result.tokens, engine: result.engine || '' });
       for (const d of result.delegations) {
         const child = createHop({
           threadId: hop.thread_id, parentHopId: hopId,
@@ -195,7 +195,7 @@ async function processHop(agentId, { hopId, phase }) {
     }
 
     // Leaf result or synthesis result → hop complete
-    updateHop(hopId, { status: 'done', response: result.reply, tokens: hop.tokens + result.tokens, finished_at: now(), error: null, stack: null });
+    updateHop(hopId, { status: 'done', response: result.reply, tokens: hop.tokens + result.tokens, engine: result.engine || '', finished_at: now(), error: null, stack: null });
     setAgentStatus(agentId, queueDepth(agentId) ? 'running' : 'idle');
     onHopDone(getHop(hopId));
   } catch (e) {

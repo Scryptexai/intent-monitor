@@ -86,9 +86,15 @@ async function loadProviders() {
 function agentCard(a) {
   const m = stMeta(a.status);
   const q = a.queueDepth || 0;
+  const engineBadge = a.engine === 'live'
+    ? '<span class="eng-tag eng-live">⚡ LIVE</span>'
+    : a.engine === 'auto'
+      ? '<span class="eng-tag eng-auto">◍ AUTO</span>'
+      : `<span class="eng-tag eng-sim" title="${esc(a.engine)}">SIM</span>`;
+  const delegs = (a.lastDelegations || []).filter(d => d !== a.agentId);
   return `<div class="agent-card st-${a.status}" data-agent="${a.agentId}">
     <div class="ac-head">
-      <span class="ac-name">${a.emoji} ${esc(a.name)} ${a.simulated ? '<span class="sim-tag">SIM</span>' : ''}</span>
+      <span class="ac-name">${a.emoji} ${esc(a.name)} ${engineBadge}</span>
       <span class="pill ${m.cls}">${m.icon} ${m.label}</span>
     </div>
     <div class="ac-meta">
@@ -99,6 +105,7 @@ function agentCard(a) {
       <span>${ago(a.metrics.lastActive)}</span>
     </div>
     ${a.currentTask ? `<div class="ac-task ${a.status === 'error' || a.status === 'api_limit' ? 'err' : ''}">${esc(a.currentTask)}</div>` : ''}
+    ${delegs.length ? `<div class="ac-delegs">↳ delegasi terakhir: ${delegs.map(d => `<b>${esc((state.agentNames[d] || d).replace(/^\S+ /, ''))}</b>`).join(', ')}</div>` : ''}
   </div>`;
 }
 
@@ -116,13 +123,43 @@ function renderOrgChart() {
     (tiers[d] ||= []).push(a);
   }
   const cls = [1, 1, 2, 3];
-  $('#org-chart').innerHTML = tiers.filter(Boolean).map((tier, i) =>
+  $('#org-chart').innerHTML = '<svg id="org-lines" class="org-lines"></svg>' + tiers.filter(Boolean).map((tier, i) =>
     `<div class="org-tier tier-${cls[i] ?? 3}">${tier.map(agentCard).join('')}</div>`
   ).join('');
   $$('#org-chart .agent-card').forEach(el =>
     el.addEventListener('click', () => openModal(el.dataset.agent)));
+  requestAnimationFrame(drawOrgLines);
   renderSysStatus();
 }
+
+/** Draw connector lines parent → child between agent cards. */
+function drawOrgLines() {
+  const svg = $('#org-lines');
+  const chart = $('#org-chart');
+  if (!svg || !chart) return;
+  const cRect = chart.getBoundingClientRect();
+  svg.setAttribute('width', cRect.width);
+  svg.setAttribute('height', cRect.height);
+  svg.setAttribute('viewBox', `0 0 ${cRect.width} ${cRect.height}`);
+  const pos = {};
+  $$('#org-chart .agent-card').forEach(el => {
+    const r = el.getBoundingClientRect();
+    pos[el.dataset.agent] = {
+      top: { x: r.left - cRect.left + r.width / 2, y: r.top - cRect.top },
+      bot: { x: r.left - cRect.left + r.width / 2, y: r.bottom - cRect.top },
+    };
+  });
+  let paths = '';
+  for (const a of state.agents) {
+    if (!a.parentId || !pos[a.parentId] || !pos[a.agentId]) continue;
+    const p = pos[a.parentId].bot, c = pos[a.agentId].top;
+    const midY = (p.y + c.y) / 2;
+    const active = a.status === 'running' ? ' org-line-active' : (a.status === 'error' || a.status === 'api_limit' ? ' org-line-err' : '');
+    paths += `<path class="org-line${active}" d="M ${p.x} ${p.y} C ${p.x} ${midY}, ${c.x} ${midY}, ${c.x} ${c.y}"/>`;
+  }
+  svg.innerHTML = paths;
+}
+window.addEventListener('resize', () => debounce('orglines', drawOrgLines, 150));
 
 function renderSysStatus() {
   const errs = state.agents.filter(a => a.status === 'error').length;
@@ -144,6 +181,7 @@ function pushFeed(evt) {
     agent_status_change: 'status', delegation: 'delegation', error: 'error',
     api_limit_warning: 'api_limit_warning', circuit_breaker: 'circuit_breaker',
     hop_update: 'hop', thread_update: 'thread', telegram: 'telegram', queue_update: 'queue',
+    fallback: 'fallback',
   }[evt.event];
   if (!label || evt.event === 'hop_update' || evt.event === 'queue_update') return;
   const d = evt.data;
@@ -153,6 +191,7 @@ function pushFeed(evt) {
   else if (evt.event === 'error') text = `${state.agentNames[d.agentId] || d.agentId}: ${d.error}`;
   else if (evt.event === 'api_limit_warning') text = `${d.provider}: sisa ${d.remaining}/${d.limit} — reset ${fmtTime(d.resetTime)}`;
   else if (evt.event === 'circuit_breaker') text = `${d.provider} breaker → ${d.state.toUpperCase()} (${d.reason})`;
+  else if (evt.event === 'fallback') text = `${state.agentNames[d.agentId] || d.agentId}: fallback ${d.from} → ${d.to} (${d.reason})`;
   else if (evt.event === 'thread_update') text = `Thread ${d.threadId} → ${d.status}`;
   else if (evt.event === 'telegram') text = `${d.direction === 'in' ? '📥' : d.direction === 'out' ? '📤' : 'ℹ️'} ${d.preview || ''}`;
 
@@ -205,6 +244,7 @@ function renderThreadView(t) {
           <span class="arrow">→</span>
           <span>${state.agentNames[h.to] || esc(h.to)}</span>
           <span class="pill pill-dim">${HOP_STATUS[h.status] || h.status}</span>
+          ${h.engine ? `<span class="pill ${h.engine === 'live' ? 'pill-ok' : h.engine.startsWith('live·fallback') ? 'pill-limit' : 'pill-dim'}" title="engine eksekusi">${h.engine === 'sim' ? '🧪 sim' : h.engine.startsWith('live·fallback') ? `↩ ${esc(h.engine.slice(5))}` : '⚡ live'}</span>` : ''}
           ${h.attempts > 1 ? `<span class="pill pill-warn">attempt ${h.attempts}</span>` : ''}
           ${h.tokens ? `<span class="pill pill-dim">${h.tokens} tok</span>` : ''}
           <span class="hop-ts">${fmtTime(h.createdAt)}</span>
@@ -381,7 +421,29 @@ async function openModal(agentId) {
   await refreshModels(a.model.provider, a.model.modelName);
   renderModalQueue(a);
   renderModalThread(agentId);
+  renderModalLogs(agentId);
   backdrop.classList.remove('hidden');
+}
+
+async function renderModalLogs(agentId) {
+  try {
+    const r = await api(`/api/agents/${agentId}/logs`);
+    $('#m-logs').innerHTML = r.events.length ? r.events.slice(0, 40).map(e => `
+      <div class="mh ${e.event === 'error' ? 'err' : ''}">
+        <div class="mh-head"><span>${esc(e.event)}</span><span>${fmtTime(e.timestamp)}</span></div>
+        <div style="font-size:11px">${esc(logLine(e))}</div>
+      </div>`).join('') : '<div class="empty">Belum ada log untuk agent ini.</div>';
+  } catch { /* ignore */ }
+}
+
+function logLine(e) {
+  const d = e.data || {};
+  if (e.event === 'error') return `${d.error}${d.stack ? ` · ${String(d.stack).split('\n')[0]}` : ''}`;
+  if (e.event === 'agent_status_change') return `→ ${d.status}${d.currentTask ? ` · ${d.currentTask.slice(0, 80)}` : ''}`;
+  if (e.event === 'delegation') return `${d.from} → ${d.to}: ${(d.reconstructedMessage || '').slice(0, 90)}`;
+  if (e.event === 'hop_update') return `hop ${d.status}${d.engine ? ` [${d.engine}]` : ''}${d.error ? ` · ${d.error}` : ''}`;
+  if (e.event === 'api_limit_warning') return `${d.provider}: sisa ${d.remaining}/${d.limit}`;
+  return JSON.stringify(d).slice(0, 120);
 }
 
 async function refreshModels(provider, selected) {
@@ -716,8 +778,17 @@ function debounce(key, fn, ms) { clearTimeout(timers[key]); timers[key] = setTim
 // ─────────────────────────────────────────────── boot
 $('#btn-refresh').addEventListener('click', () => { loadAgents(); loadThreads(); loadMetrics(); });
 
+$('#mode-select').addEventListener('change', async (e) => {
+  try {
+    await api('/api/mode', { method: 'POST', body: JSON.stringify({ mode: e.target.value }) });
+    toast(`Engine mode: ${e.target.value.toUpperCase()}${e.target.value === 'live' ? ' — semua call ke endpoint real, error akan tampil apa adanya' : e.target.value === 'sim' ? ' — simulasi (demo)' : ' — real bila kredensial/gateway tersedia'}`, 'ok');
+    loadAgents();
+  } catch (err) { toast(err.message, 'err'); }
+});
+
 (async function boot() {
   await loadProviders();
+  try { const m = await api('/api/mode'); $('#mode-select').value = m.mode; } catch { /* default */ }
   await Promise.all([loadAgents(), loadThreads(), loadMetrics()]);
   const evts = await api('/api/events?limit=30').catch(() => []);
   for (const e of evts.reverse()) pushFeed(e);

@@ -42,6 +42,7 @@ const rowToAgent = (r) => r && ({
     provider: r.provider, modelName: r.model_name, baseUrl: r.base_url,
     apiKey: r.api_key, temperature: r.temperature, maxTokens: r.max_tokens,
   },
+  modelAlias: r.model_alias || '',
   systemPrompt: r.system_prompt,
   status: r.status, currentTask: r.current_task,
   paused: !!r.paused, injectError: !!r.inject_error,
@@ -67,7 +68,7 @@ export function updateAgentConfig(id, patch) {
   const allowed = {
     provider: 'provider', modelName: 'model_name', baseUrl: 'base_url', apiKey: 'api_key',
     temperature: 'temperature', maxTokens: 'max_tokens', systemPrompt: 'system_prompt',
-    name: 'name', injectError: 'inject_error', paused: 'paused',
+    name: 'name', injectError: 'inject_error', paused: 'paused', modelAlias: 'model_alias',
   };
   const sets = []; const vals = [];
   for (const [k, col] of Object.entries(allowed)) {

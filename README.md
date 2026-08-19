@@ -28,10 +28,16 @@ cp .env.example .env      # opsional: isi TELEGRAM_BOT_TOKEN + provider keys
 npm start                 # → http://localhost:3001
 ```
 
-> **Tanpa API key pun sistem tetap hidup** — agent berjalan dalam *simulation mode*
-> (mock brain dengan routing heuristik, latensi & token realistis, simulasi quota),
-> sehingga seluruh pipeline — delegasi, audit, error, retry, circuit breaker — dapat
-> didemokan penuh. Isi API key (via dashboard atau `.env`) untuk go-live per-agent.
+> **Engine mode (selector di header):**
+> - **LIVE** — semua call ke endpoint real (Hermes gateway / provider); error tampil apa adanya.
+> - **AUTO** *(default)* — real bila API key tersedia **atau** gateway keyless (Hermes `127.0.0.1:20128`) lolos health-check; selain itu simulasi. Di mesin produksi intent-company, mode AUTO otomatis menjadi LIVE.
+> - **SIM** — simulasi penuh (demo/dev).
+>
+> Setiap hop diberi label engine (`⚡ live`, `🧪 sim`, `↩ fallback→model`) — tidak ada aktivitas simulasi yang menyamar sebagai real.
+>
+> **Fallback tanpa kehilangan konteks:** saat call real gagal, runtime otomatis menjalani
+> fallback chain dari `model-routing.yaml` (mis. `creative_writer → research_reasoner → fallback_reasoner → default gateway`)
+> dengan **pesan + konteks yang sama persis** — lalu manual switch provider/model + Retry per-hop tetap tersedia.
 
 ## Fitur
 

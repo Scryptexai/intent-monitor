@@ -8,7 +8,7 @@ import { seedAgents, listAgents, setAgentStatus } from './agents.js';
 import { bus } from './events.js';
 import { router } from './routes.js';
 import { startTelegram } from './telegram.js';
-import { syncCompany } from './company.js';
+import { syncCompany, startAutoSync } from './company.js';
 
 seedAgents();
 // Reset transient state from previous run
@@ -44,5 +44,7 @@ server.listen(config.port, '0.0.0.0', () => {
 
 startTelegram();
 
-// Best-effort sync of the Intent Company OS source-of-truth on boot
-syncCompany({ adopt: true }).catch(e => log('warn', 'Company OS sync failed (will retry via dashboard):', e.message));
+// Best-effort sync of the Intent Company OS source-of-truth on boot + periodic polling
+syncCompany({ adopt: true })
+  .catch(e => log('warn', 'Company OS sync failed (will retry via dashboard):', e.message))
+  .finally(() => startAutoSync());

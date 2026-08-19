@@ -23,7 +23,28 @@ export function authHeaders(provider, apiKey) {
   if (auth === 'anthropic') {
     return { 'x-api-key': apiKey, 'anthropic-version': '2023-06-01' };
   }
-  return { Authorization: `Bearer ${apiKey}` };
+  return apiKey ? { Authorization: `Bearer ${apiKey}` } : {};
+}
+
+// ── Endpoint health (for keyless gateways like Hermes local) ───────────────
+const healthCache = new Map(); // baseUrl → { ok, at }
+export async function endpointHealthy(baseUrl) {
+  if (!baseUrl) return false;
+  const c = healthCache.get(baseUrl);
+  if (c && Date.now() - c.at < 30000) return c.ok;
+  let ok = false;
+  try {
+    const res = await fetch(`${baseUrl.replace(/\/$/, '')}/models`, { signal: AbortSignal.timeout(4000) });
+    ok = res.status < 500;
+  } catch { ok = false; }
+  healthCache.set(baseUrl, { ok, at: Date.now() });
+  return ok;
+}
+
+/** Sync peek at the last cached health result (null = never checked). */
+export function healthPeek(baseUrl) {
+  const c = healthCache.get(baseUrl);
+  return c ? c.ok : null;
 }
 
 // ── Rate limit tracking (from response headers) ─────────────────────────────

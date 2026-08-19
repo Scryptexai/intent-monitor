@@ -1,27 +1,48 @@
 import express from 'express';
-import { db } from './db.js';
+import { db, getSetting, setSetting } from './db.js';
 import { config } from './config.js';
 import { listAgents, getAgent, updateAgentConfig, setAgentStatus } from './agents.js';
-import { PROVIDERS, listModels, testConnection, rateLimits, resolveKey } from './providers.js';
+import { PROVIDERS, listModels, testConnection, rateLimits, resolveKey, resolveBaseUrl, healthPeek, endpointHealthy } from './providers.js';
 import { allBreakers } from './circuitBreaker.js';
 import {
   startThread, listThreads, getThread, agentThread,
   queueDepth, queueItems, retryHop, retryAgent, skipHop, resumeAgent, enqueue,
 } from './orchestrator.js';
 import { telegramStatus, configureTelegram } from './telegram.js';
-import { recentEvents } from './events.js';
+import { recentEvents, emit } from './events.js';
 import { syncCompany, companyOverview, companyState, testGateway, companyDoc, COMPANY } from './company.js';
 
 export const router = express.Router();
 
 const maskKey = (k) => (k ? `${k.slice(0, 4)}••••${k.slice(-4)}` : '');
 
+const lastDelegationsStmt = () => db.prepare('SELECT to_agent FROM hops WHERE from_agent = ? ORDER BY created_at DESC LIMIT 8');
+
+function effectiveEngine(a) {
+  const mode = getSetting('runtime_mode', 'auto');
+  if (mode === 'sim') return 'sim';
+  const key = resolveKey(a.model.provider, a.model.apiKey);
+  if (key) return 'live';
+  const p = PROVIDERS[a.model.provider];
+  if (p?.keyless) {
+    const h = healthPeek(resolveBaseUrl(a.model.provider, a.model.baseUrl));
+    if (h === true) return 'live';
+    if (h === false) return mode === 'live' ? 'live (gateway offline!)' : 'sim (gateway offline)';
+    return mode === 'live' ? 'live' : 'auto';
+  }
+  return mode === 'live' ? 'live (no key!)' : 'sim';
+}
+
 function publicAgent(a) {
+  const delegs = [...new Set(lastDelegationsStmt().all(a.agentId).map(r => r.to_agent))].slice(0, 5);
+  const engine = effectiveEngine(a);
   return {
     ...a,
     model: { ...a.model, apiKey: maskKey(a.model.apiKey), apiKeySet: !!resolveKey(a.model.provider, a.model.apiKey) },
     queueDepth: queueDepth(a.agentId),
-    simulated: !resolveKey(a.model.provider, a.model.apiKey),
+    engine,
+    simulated: engine.startsWith('sim'),
+    lastDelegations: delegs,
   };
 }
 
@@ -76,6 +97,33 @@ router.post('/api/agents/:id/test', wrap(async (req, res) => {
 router.get('/api/agents/:id/thread', wrap((req, res) => res.json(agentThread(req.params.id))));
 router.get('/api/agents/:id/queue', wrap((req, res) => res.json({ agentId: req.params.id, depth: queueDepth(req.params.id), items: queueItems(req.params.id) })));
 router.post('/api/agents/:id/retry', wrap((req, res) => res.json(retryAgent(req.params.id))));
+
+// Per-agent log: persisted events involving this agent + recent hops
+router.get('/api/agents/:id/logs', wrap((req, res) => {
+  const id = req.params.id;
+  const events = db.prepare('SELECT event, data, ts FROM events WHERE data LIKE ? ORDER BY id DESC LIMIT 80')
+    .all(`%"${id}"%`)
+    .map(r => ({ event: r.event, data: JSON.parse(r.data), timestamp: r.ts }));
+  res.json({ agentId: id, events });
+}));
+
+// ── Runtime execution mode ───────────────────────────────────────────────────
+
+router.get('/api/mode', wrap(async (req, res) => {
+  const mode = getSetting('runtime_mode', 'auto');
+  // opportunistically refresh gateway health so the UI reflects reality
+  const gw = PROVIDERS.hermes;
+  if (gw?.baseUrl) endpointHealthy(gw.baseUrl).catch(() => {});
+  res.json({ mode, modes: ['auto', 'live', 'sim'] });
+}));
+
+router.post('/api/mode', wrap((req, res) => {
+  const { mode } = req.body || {};
+  if (!['auto', 'live', 'sim'].includes(mode)) return res.status(400).json({ error: 'mode harus auto|live|sim' });
+  setSetting('runtime_mode', mode);
+  emit('mode_change', { mode, timestamp: new Date().toISOString() });
+  res.json({ mode });
+}));
 
 router.post('/api/agents/:id/pause', wrap((req, res) => {
   updateAgentConfig(req.params.id, { paused: true });

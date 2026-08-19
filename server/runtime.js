@@ -1,17 +1,27 @@
-import { PROVIDERS, resolveKey, resolveBaseUrl, authHeaders, trackRateLimit, setRateLimit } from './providers.js';
+import { PROVIDERS, resolveKey, resolveBaseUrl, authHeaders, trackRateLimit, setRateLimit, endpointHealthy } from './providers.js';
 import { canPass, recordSuccess, recordFailure, checkQuota } from './circuitBreaker.js';
 import { consumeInjectError, getAgent } from './agents.js';
 import { config } from './config.js';
+import { getSetting } from './db.js';
+import { emit } from './events.js';
+import { aliasFallbackModels } from './company.js';
 
 /**
- * Run one agent turn. Returns { reply, delegations[], tokens, simulated }.
- * - Real mode  : provider API key available → live LLM call (OpenAI-compatible or Anthropic).
- * - Simulation : no key → deterministic mock brain with realistic latency & token accounting.
- * Both paths honour the circuit breaker and error injection (for demoing error capture).
+ * Run one agent turn. Returns { reply, delegations[], tokens, engine }.
+ * Engine selection (runtime_mode setting: auto | live | sim):
+ *   live : always call the real endpoint (errors surface as-is)
+ *   sim  : always simulate (demo/dev)
+ *   auto : real when an API key exists OR the provider is a keyless gateway
+ *          (Hermes local) that responds to health checks; otherwise simulate.
+ * Real calls walk the model-routing fallback chain automatically —
+ * same message + context, so NO context is lost on fallback.
  */
 export async function runAgentTurn(agent, { message, context = {}, phase = 'delegate', childResults = [] }) {
   const provider = agent.model.provider;
   const key = resolveKey(provider, agent.model.apiKey);
+  const keyless = !!PROVIDERS[provider]?.keyless;
+  const baseUrl = resolveBaseUrl(provider, agent.model.baseUrl);
+  const mode = getSetting('runtime_mode', 'auto');
 
   if (agent.injectError && consumeInjectError(agent.agentId)) {
     const err = new Error(`Rate limit exceeded for ${provider}/${agent.model.modelName} (injected for demo)`);
@@ -32,9 +42,14 @@ export async function runAgentTurn(agent, { message, context = {}, phase = 'dele
   }
   checkQuota(provider);
 
+  let useReal;
+  if (mode === 'sim') useReal = false;
+  else if (mode === 'live') useReal = true;
+  else useReal = !!key || (keyless && await endpointHealthy(baseUrl));
+
   try {
-    const result = key
-      ? await realTurn(agent, { message, context, phase, childResults, key })
+    const result = useReal
+      ? await realTurnWithFallback(agent, { message, context, phase, childResults, key })
       : await simulatedTurn(agent, { message, context, phase, childResults });
     recordSuccess(provider);
     return result;
@@ -44,10 +59,37 @@ export async function runAgentTurn(agent, { message, context = {}, phase = 'dele
   }
 }
 
+/** Try the configured model first, then the semantic-alias fallback chain (same context). */
+async function realTurnWithFallback(agent, opts) {
+  const chain = [agent.model.modelName, ...aliasFallbackModels(agent.modelAlias, agent.model.modelName)];
+  let lastErr = null;
+  for (let i = 0; i < chain.length; i++) {
+    try {
+      const result = await realTurn(agent, { ...opts, modelName: chain[i] });
+      result.engine = i === 0 ? 'live' : `live·fallback→${chain[i]}`;
+      if (i > 0) {
+        emit('fallback', {
+          agentId: agent.agentId, provider: agent.model.provider,
+          from: chain[0], to: chain[i], attempt: i,
+          reason: String(lastErr?.message || '').slice(0, 160),
+          timestamp: new Date().toISOString(),
+        });
+      }
+      return result;
+    } catch (e) {
+      lastErr = e;
+      // Auth failures won't be fixed by another model — stop walking the chain
+      if (e.status === 401 || e.status === 403) break;
+    }
+  }
+  throw lastErr;
+}
+
 // ── Real LLM path ────────────────────────────────────────────────────────────
 
-async function realTurn(agent, { message, context, phase, childResults, key }) {
+async function realTurn(agent, { message, context, phase, childResults, key, modelName }) {
   const provider = agent.model.provider;
+  const model = modelName || agent.model.modelName;
   const base = resolveBaseUrl(provider, agent.model.baseUrl).replace(/\/$/, '');
   const sys = buildSystemPrompt(agent, phase);
   const user = buildUserMessage(agent, { message, context, phase, childResults });
@@ -58,7 +100,7 @@ async function realTurn(agent, { message, context, phase, childResults, key }) {
       method: 'POST',
       headers: { ...authHeaders(provider, key), 'content-type': 'application/json' },
       body: JSON.stringify({
-        model: agent.model.modelName, max_tokens: agent.model.maxTokens,
+        model, max_tokens: agent.model.maxTokens,
         system: sys, messages: [{ role: 'user', content: user }],
         temperature: agent.model.temperature,
       }),
@@ -74,7 +116,7 @@ async function realTurn(agent, { message, context, phase, childResults, key }) {
       method: 'POST',
       headers: { ...authHeaders(provider, key), 'content-type': 'application/json' },
       body: JSON.stringify({
-        model: agent.model.modelName, max_tokens: agent.model.maxTokens,
+        model, max_tokens: agent.model.maxTokens,
         temperature: agent.model.temperature,
         messages: [{ role: 'system', content: sys }, { role: 'user', content: user }],
       }),
@@ -88,7 +130,7 @@ async function realTurn(agent, { message, context, phase, childResults, key }) {
   }
 
   const parsed = parseAgentJSON(text, agent);
-  return { ...parsed, tokens, simulated: false };
+  return { ...parsed, tokens, engine: 'live' };
 }
 
 async function httpError(res, provider) {
@@ -151,7 +193,7 @@ async function simulatedTurn(agent, { message, context, phase, childResults }) {
   const tokens = 180 + Math.floor(Math.random() * 900);
 
   if (phase === 'synthesize') {
-    return { reply: synthReply(agent, message, childResults), delegations: [], tokens, simulated: true };
+    return { reply: synthReply(agent, message, childResults), delegations: [], tokens, engine: 'sim' };
   }
 
   // ── Delegating agent: pick relevant direct reports (registry-driven) ──
@@ -165,12 +207,12 @@ async function simulatedTurn(agent, { message, context, phase, childResults }) {
     }));
     return {
       reply: `Memahami task. Mendelegasikan ke ${targets.map(t => t.name).join(', ')} sesuai domain masing-masing.`,
-      delegations, tokens, simulated: true,
+      delegations, tokens, engine: 'sim',
     };
   }
 
   // ── Leaf agent: produce a deliverable ──
-  return { reply: leafReply(agent, message), delegations: [], tokens, simulated: true };
+  return { reply: leafReply(agent, message), delegations: [], tokens, engine: 'sim' };
 }
 
 // Domain classification per agent id (works for the intent-company registry & any similar roster)
