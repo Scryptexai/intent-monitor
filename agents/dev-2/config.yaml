@@ -1,0 +1,11 @@
+agentId: dev-2
+name: Dev Agent 2
+role: dev
+emoji: "💻"
+parentId: cto-1
+subAgents: []
+model:
+  provider: gemini
+  modelName: gemini-2.0-flash
+  temperature: 0.3
+  maxTokens: 4096

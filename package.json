@@ -1,0 +1,20 @@
+{
+  "name": "intent-monitor",
+  "version": "1.0.0",
+  "description": "INTENT — Hierarchical multi-agent orchestration dashboard with Telegram bot interface",
+  "main": "server/index.js",
+  "type": "module",
+  "scripts": {
+    "start": "node --no-warnings server/start.js",
+    "dev": "node --no-warnings --watch server/start.js"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.5",
+    "express": "^4.21.0",
+    "ws": "^8.18.0",
+    "yaml": "^2.5.0"
+  }
+}

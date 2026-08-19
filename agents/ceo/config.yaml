@@ -1,0 +1,11 @@
+agentId: ceo-1
+name: CEO Agent
+role: ceo
+emoji: "👑"
+parentId: null
+subAgents: [cto-1, cmo-1]
+model:
+  provider: openai
+  modelName: gpt-4o
+  temperature: 0.7
+  maxTokens: 4096
