@@ -1,141 +1,227 @@
-# 🎯 INTENT — Agent Control Center
+# INTENT Monitor
 
-Dashboard orkestrasi **multi-agent hierarkis** dengan **Telegram bot sebagai antarmuka utama** — tersambung langsung ke source-of-truth **[INTENT COMPANY OS](https://github.com/Scryptexai/intent-company)** (`branch master`).
+INTENT Monitor is a local observability dashboard for an existing Hermes Agent installation on a user's terminal, workstation, or VPS.
 
-```
-User (Telegram)
-    ↓
-🧭 CEO Executive (Naura) — entry point
-    ↓ delegasi
-├── 🛠️ CTO (Raka)  ──→ 🖥️ frontend · 🗄️ backend · 🛡️ infra-sec · 🧪 tech-qa
-├── 📣 CMO (Alexa) ──→ 🔬 research · 📎 extractor · 🧠 strategy · ✍️ writer
-│                       🎨 visual · 🪄 platform · ✅ review-qa · 📊 analytics · 👁️ monitor
-├── 💰 CFO (Morgan)
-└── 🔀 event-router (Aruna)          👑 founder-interface = approval gate
-```
+Core principles:
 
-Roster di atas **bukan hard-code** — diadopsi otomatis dari `agents/registry.yaml` repo intent-company saat sync.
+- Dynamic discovery, not a static roster.
+- Local-first: the monitor reads the user's local Hermes runtime and local filesystem.
+- Read-only by default: the installer and server do not change Hermes config, provider, model, skills, memory, profiles, or sessions.
+- No universal default provider: HNCSEC, agentrouter, 9router, local gateway, OpenRouter, or any other provider are all treated as whatever the user already configured.
+- `intent-company` is an optional example integration, not a locked default setup.
+- Monitor data and the monitor SQLite database live on the user's localhost unless the user explicitly deploys it differently.
 
-**Filosofi:** delegasi hierarkis, transparansi penuh (setiap hop dapat diaudit), resiliensi (error di-capture per-agent tanpa mengganggu komponen lain dan tanpa mengulang chain dari awal).
+## What the monitor discovers
 
----
-
-## Quick Start
+Default discovery target:
 
 ```bash
-npm install
-cp .env.example .env      # opsional: isi TELEGRAM_BOT_TOKEN + provider keys
-npm start                 # → http://localhost:3001
+${HERMES_HOME:-~/.hermes}
 ```
 
-> **Engine mode (selector di header):**
-> - **LIVE** — semua call ke endpoint real (Hermes gateway / provider); error tampil apa adanya.
-> - **AUTO** *(default)* — real bila API key tersedia **atau** gateway keyless (Hermes `127.0.0.1:20128`) lolos health-check; selain itu simulasi. Di mesin produksi intent-company, mode AUTO otomatis menjadi LIVE.
-> - **SIM** — simulasi penuh (demo/dev).
->
-> Setiap hop diberi label engine (`⚡ live`, `🧪 sim`, `↩ fallback→model`) — tidak ada aktivitas simulasi yang menyamar sebagai real.
->
-> **Fallback tanpa kehilangan konteks:** saat call real gagal, runtime otomatis menjalani
-> fallback chain dari `model-routing.yaml` (mis. `creative_writer → research_reasoner → fallback_reasoner → default gateway`)
-> dengan **pesan + konteks yang sama persis** — lalu manual switch provider/model + Retry per-hop tetap tersedia.
+The monitor reads:
 
-## Fitur
+- Default Hermes profile:
+  - `~/.hermes/config.yaml`
+  - `~/.hermes/skills/`
+  - `~/.hermes/memories/`
+  - `~/.hermes/state.db`
+  - `~/.hermes/sessions/`
+- Named Hermes profiles:
+  - `~/.hermes/profiles/<name>/config.yaml`
+  - `skills/`
+  - `memories/`
+  - `sessions/`
+  - `state.db`
+  - gateway/log metadata when present
+- Active provider/model/base URL from the existing Hermes config.
+- Model aliases and fallback providers already configured in Hermes.
+- Skill files and memory files already present on disk.
+- Optional project/example roots when the user provides them.
 
-### Company OS (integrasi `Scryptexai/intent-company@master`)
-Berdasarkan `docs/AGENT_HERMES_ARCHITECTURE.md` di repo tersebut:
-- **Sync dari GitHub** (tombol di dashboard / otomatis saat boot): menarik
-  `agents/registry.yaml`, `config/model-routing.yaml`, `config/workflow.yaml`,
-  `config/authority.yaml`, `config/company-stage.yaml`, `state/intent_os.db`, `state/events.jsonl`
-- **Adopsi roster**: 19 profil Hermes (founder/ceo/cmo/cto/cfo + workers/specialists) menjadi
-  agent monitor — hierarki dari `reports_to`, model dari resolusi `model_alias` → `model-routing.yaml`,
-  system prompt dari objective/can/cannot + delegation protocol
-- **Model routing view**: alias semantik per tier (T0 deterministic → T4 ceo_reasoner), fallback,
-  info **Hermes Local Gateway** (`http://127.0.0.1:20128/v1`, default `cx/gpt-5.6-luna`) + tombol test gateway
-- **Job board**: jobs riil dari `state/intent_os.db` dikelompokkan per state machine
-  (REQUESTED → … → PUBLISHED/QUARANTINED)
-- **Approvals, artifacts, claims, audit, event stream** riil dari state repo
-- Provider **`hermes`** terdaftar otomatis dengan model dari routing config —
-  agent hasil adopsi live saat monitor dijalankan di mesin yang sama dengan gateway
-- `COMPANY_LOCAL_PATH` di `.env`: bila repo intent-company ada di mesin yang sama,
-  state dibaca **live dari disk** (bukan snapshot GitHub)
+The monitor displays:
 
-### Agents
-- Grid hierarki organisasi, status real-time: 🟢 Running · 🟡 Idle · 🔴 Error · ⚠️ API Limit · ⏸ Paused
-- Detail per agent: model, provider, queue depth, last activity, current task
-- **Model & Provider switching** — dropdown provider (OpenAI, Anthropic, Qwen/DashScope, Gemini, Grok, Custom), model list dinamis dari `/v1/models` (live bila key tersedia, fallback katalog), Base URL + API Key (masked) manual
-- **Test Connection** per agent: base URL reachable → API key valid → model tersedia → sample response + latency
-- Pause / Resume, Retry semua error, 💥 Inject Error (chaos demo)
+- Discovered agent/profile list.
+- Profile name and identity metadata when available.
+- Provider, model, base URL, aliases, and fallback chain.
+- Skill count and skill paths.
+- Memory count and memory paths.
+- Session/history/state files detected locally.
+- Monitor-owned threads/tasks/hops if execution features are used.
+- Optional live model list from a provider `/models` endpoint when requested.
 
-### Delegations (Audit)
-- Thread timeline per-hop: `User → CEO → CTO → Dev1 …`
-- Setiap hop menyimpan: **pesan asli** vs **pesan rekonstruksi**, context, timestamp, status, attempts, token
-- **Error capture spesifik**: hop yang gagal di-highlight dengan pesan + stack trace
-- **Retry per-hop** — chain melanjut dari titik gagal, *tidak* diulang dari awal; **Skip** → status `partial_completion`
-- Simulator pesan (jalur yang sama persis dengan pesan Telegram)
+## What the monitor does not do by default
 
-### Analytics
-- Token usage & API calls per agent, hop activity 24 jam
-- **API Limit Monitoring**: quota bar per provider (remaining/limit + reset time) dari response header (atau simulasi)
-- **Circuit breaker traffic-light** per provider: CLOSED → OPEN (rate limit / failure ratio / quota ≥ threshold) → HALF-OPEN (cooldown / manual-retry probe)
+The monitor does not:
 
-### Config
-- Telegram bot: token + allowed user ID, hot-connect dari dashboard (long-polling, tanpa webhook)
-- Registry provider + status env key, pengaturan resiliensi
+- Run `hermes config set`.
+- Change the user's default provider or model.
+- Write provider credentials into Hermes config.
+- Modify skills, memory, profiles, or sessions.
+- Delete or overwrite existing agents.
+- Adopt the `intent-company` roster unless explicitly requested.
+- Treat any provider as the universal default.
 
-## Telegram Bot
+If the monitor changes the user's Hermes setup without an explicit command, that is a bug.
 
-1. Buat bot via **@BotFather**, salin token.
-2. Tempel di tab **Config** (atau `TELEGRAM_BOT_TOKEN` di `.env`) → *Save & Connect*.
-3. Chat bot Anda: setiap pesan masuk ke **CEO Agent**, didelegasikan ke bawah, dan hasil
-   sintesis akhir dibalas otomatis. Semua hop terekam di tab **Delegations**.
-4. `TELEGRAM_ALLOWED_USER_ID` membatasi bot hanya untuk Anda.
+## Requirements
 
-## API
+- Node.js >= 20
+- npm
+- curl
+- Hermes Agent is recommended for full discovery
 
-| Method | Endpoint | Deskripsi |
-|---|---|---|
-| GET | `/api/agents` | List agent + status + queue depth |
-| PUT | `/api/agents/:id/model` | Update model/temperature/maxTokens |
-| PUT | `/api/agents/:id/provider` | Update provider/baseUrl/apiKey |
-| PUT | `/api/agents/:id/config` | Update system prompt / inject error |
-| POST | `/api/agents/:id/test` | Test connection (URL + key + model + sample) |
-| GET | `/api/agents/:id/thread` | Hops yang melibatkan agent |
-| GET | `/api/agents/:id/queue` | Isi queue agent |
-| POST | `/api/agents/:id/retry` | Retry semua hop error milik agent |
-| POST | `/api/agents/:id/pause` · `/resume` | Pause / resume |
-| GET | `/api/threads` · `/api/threads/:id` | Audit delegasi per-hop |
-| POST | `/api/hops/:id/retry` · `/skip` | Retry / skip satu hop |
-| POST | `/api/messages` | Simulasikan pesan user → CEO |
-| GET | `/api/company` | Registry, model routing, workflow, sync meta |
-| POST | `/api/company/sync` | Sync dari GitHub + adopsi roster |
-| GET | `/api/company/state` | Jobs/approvals/artifacts/claims/events riil |
-| GET | `/api/company/gateway` | Test Hermes local gateway |
-| GET | `/api/company/doc` | AGENT_HERMES_ARCHITECTURE.md (synced) |
-| GET | `/api/metrics` | Status, token, rate limits, breakers, hourly |
-| GET | `/v1/models?provider=&kind=` | Model discovery (live/katalog, filter kind) |
-| GET | `/api/telegram` · POST | Status / konfigurasi bot |
-| WS | `/ws` | Event stream real-time |
+Hermes Agent:
 
-**WebSocket events:** `agent_status_change`, `delegation`, `hop_update`, `thread_update`, `api_limit_warning`, `error`, `circuit_breaker`, `queue_update`, `telegram`.
+- Repository: https://github.com/NousResearch/hermes-agent
+- Documentation: https://hermes-agent.nousresearch.com/docs
 
-## Arsitektur
+Official Hermes install flow:
 
-```
-server/
-├── index.js          Express + WebSocket + static dashboard
-├── start.js          Bootstrap (system CA untuk fetch di balik TLS proxy)
-├── company.js        Konektor INTENT COMPANY OS (sync GitHub, adopsi roster, state reader)
-├── orchestrator.js   Queue per-agent, delegasi, sintesis bubble-up, retry surgical
-├── runtime.js        LLM adapters (OpenAI-compatible + Anthropic) & simulation brain (registry-driven)
-├── agents.js         Registry (seed dari agents/*/config.yaml → SQLite) + root agent
-├── providers.js      Provider registry, /v1/models discovery, connection test, rate-limit headers
-├── circuitBreaker.js Traffic-light breaker per provider + exponential backoff + jitter
-├── telegram.js       Long-polling bot (tanpa SDK eksternal)
-├── routes.js         REST API
-├── events.js         Event bus → WS broadcast + audit log (SQLite)
-└── db.js             SQLite (node:sqlite, WAL)
+```bash
+curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash
+hermes setup
+hermes doctor
 ```
 
-**Alur eksekusi:** pesan → hop `user→ceo` → agent memproses (`delegate` phase) → JSON `{reply, delegations[]}` → child hops di-enqueue ke sub-agent → saat semua child `done`, parent menjalankan `synthesize` phase → hasil naik ke atas → root hop selesai → reply Telegram.
+9router / provider router:
 
-**Resiliensi:** 429 → agent `api_limit` + breaker OPEN (manual retry = probe half-open, atau switch model/provider); 5xx → auto-retry `MAX_RETRIES`× dengan exponential backoff + jitter; error apa pun → thread `partial_completion`, hop lain tetap jalan.
+If the user uses 9router or another provider router, configure it in Hermes first. The monitor reads the resulting local Hermes setup.
+
+## Install INTENT Monitor
+
+```bash
+cd intent-monitor
+./install-universal.sh
+npm start
+```
+
+The installer:
+
+1. Checks Node/npm/curl.
+2. Prints Hermes version/config information if `hermes` is available.
+3. Reads the number of local Hermes profiles under `$HERMES_HOME/profiles`.
+4. Installs monitor Node dependencies.
+5. Creates the monitor `.env` from `.env.example` only if `.env` does not exist.
+6. Validates JavaScript syntax.
+7. Starts a temporary local monitor and validates `/api/agents` and `/api/discovery`.
+
+The installer does not run `hermes config set` and does not modify the user's Hermes setup.
+
+## Monitor configuration
+
+`.env` configures only the monitor process:
+
+```bash
+DASHBOARD_PORT=3001
+HERMES_HOME=/path/to/.hermes   # optional, default ~/.hermes
+COMPANY_AUTO_SYNC=false
+COMPANY_ADOPT_ROSTER=false
+```
+
+If Hermes uses the default path, `HERMES_HOME` can remain unset.
+
+## Discovery API
+
+```bash
+curl http://127.0.0.1:3001/api/discovery
+curl http://127.0.0.1:3001/api/agents
+curl http://127.0.0.1:3001/api/providers
+curl http://127.0.0.1:3001/v1/models
+```
+
+Fetch a model list from a specific provider endpoint:
+
+```bash
+curl -X POST http://127.0.0.1:3001/api/discovery/provider-models \
+  -H 'content-type: application/json' \
+  -d '{"baseUrl":"https://api.example.com/v1","apiKey":"OPTIONAL"}'
+```
+
+This only reads `/models` from the given endpoint. It does not change configuration.
+
+## Optional: `intent-company` example integration
+
+`intent-company` can be used as an example source for registry/workflow/state reading.
+
+Default mode:
+
+```bash
+COMPANY_AUTO_SYNC=false
+COMPANY_ADOPT_ROSTER=false
+```
+
+Read metadata from `intent-company` without adopting its roster:
+
+```bash
+COMPANY_AUTO_SYNC=true
+COMPANY_ADOPT_ROSTER=false
+```
+
+Adopt the example roster into the monitor database only when explicitly requested:
+
+```bash
+COMPANY_ADOPT_ROSTER=true
+```
+
+Roster adoption affects only the monitor's local database view. It does not modify Hermes profiles or Hermes config.
+
+## Run
+
+```bash
+cd intent-monitor
+npm start
+# open http://127.0.0.1:3001
+```
+
+## Testing
+
+An in-process end-to-end suite exercises the orchestration guarantees against a
+fake OpenAI-compatible provider — no API keys, no network, no running server,
+and each file on its own throwaway SQLite database.
+
+```bash
+npm test                 # run every test/*.test.mjs, sequentially
+npm test -- provider     # run only files whose name matches "provider"
+```
+
+Coverage, ordered by risk:
+
+| File | What it proves |
+|------|----------------|
+| `discovery.test.mjs` | Agents are discovered across several Hermes roots (multi-machine); same-named profiles get collision-safe `name@root-slug` ids and each keeps its own node's config. |
+| `provider-swap.test.mjs` | Swapping an agent's provider mid-turn pauses, requeues, and resumes the SAME hop on the new provider — job context preserved, no restart from scratch. |
+| `model-hotswap.test.mjs` | The same guarantee for a model change during an active job. |
+| `fallback-chain.test.mjs` | When the primary model fails, the configured fallback provider serves the same hop without restarting. |
+| `failure-recovery.test.mjs` | 429 → `api_limit` + breaker opens, no auto-retry; 5xx and network faults → recoverable auto-retry with backoff. |
+| `crash-recovery.test.mjs` | `recoverQueues()` rebuilds the queues from the durable hops table after a crash (reclaims orphaned hops, resumes lost synthesis, skips vanished agents). |
+| `c5-delegation-guard.test.mjs` | Delegations to unknown agents are dropped; real sub-agent delegation + synthesis still complete. |
+
+## Troubleshooting
+
+Agent/profile does not appear:
+
+```bash
+curl http://127.0.0.1:3001/api/discovery
+```
+
+Then check:
+
+- `HERMES_HOME`
+- `~/.hermes/config.yaml`
+- `~/.hermes/profiles/*/config.yaml`
+
+Skill or memory counts are empty:
+
+- Check whether the profile has `skills/` or `memories/` directories.
+- Some profiles may not have memory files yet.
+
+Model list does not appear:
+
+- Confirm the provider exposes an OpenAI-compatible `/models` endpoint.
+- Use `/api/discovery/provider-models` with the provider base URL.
+- If the endpoint cannot be reached, the monitor still displays locally configured models.
+
+## Local data
+
+By default, the monitor runs on localhost and stores its own database under the local monitor directory. Hermes data, monitor data, and discovered files remain local to the user's machine unless the user deploys or exposes the service differently.

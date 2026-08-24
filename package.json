@@ -6,7 +6,8 @@
   "type": "module",
   "scripts": {
     "start": "node --no-warnings server/start.js",
-    "dev": "node --no-warnings --watch server/start.js"
+    "dev": "node --no-warnings --watch server/start.js",
+    "test": "node --no-warnings test/run-all.mjs"
   },
   "engines": {
     "node": ">=22"

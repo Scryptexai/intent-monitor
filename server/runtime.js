@@ -5,6 +5,24 @@ import { config } from './config.js';
 import { getSetting } from './db.js';
 import { emit } from './events.js';
 import { aliasFallbackModels } from './company.js';
+import { hermesFallbackProviders } from './hermesConfig.js';
+
+/** Error marking a turn that an operator cancelled (pause / provider hot-swap). */
+export function abortError(reason = 'aborted') {
+  const err = new Error(`Turn cancelled: ${reason}`);
+  err.name = 'AbortError';
+  err.aborted = true;
+  err.recoverable = true; // the hop goes back to 'queued', it is not a failure
+  return err;
+}
+
+const isAbort = (e) => !!e && (e.aborted === true || e.name === 'AbortError');
+
+/** Per-request signal: our cancel signal (pause/swap) OR the queue timeout. */
+function turnSignal(signal) {
+  const timeout = AbortSignal.timeout(config.queue.timeout);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
 
 /**
  * Run one agent turn. Returns { reply, delegations[], tokens, engine }.
@@ -15,13 +33,20 @@ import { aliasFallbackModels } from './company.js';
  *          (Hermes local) that responds to health checks; otherwise simulate.
  * Real calls walk the model-routing fallback chain automatically —
  * same message + context, so NO context is lost on fallback.
+ *
+ * `signal` lets an operator cancel an in-flight turn (pause / provider swap).
+ * A cancelled turn throws an AbortError and is requeued rather than failed,
+ * and never counts against the provider's circuit breaker.
  */
-export async function runAgentTurn(agent, { message, context = {}, phase = 'delegate', childResults = [] }) {
-  const provider = agent.model.provider;
-  const key = resolveKey(provider, agent.model.apiKey);
+export async function runAgentTurn(agent, { message, context = {}, phase = 'delegate', childResults = [], providerOverride = null, modelOverride = null, signal = null }) {
+  const provider = providerOverride || agent.model.provider;
+  const model = modelOverride || agent.model.modelName;
+  const key = resolveKey(provider, provider === agent.model.provider ? agent.model.apiKey : '');
   const keyless = !!PROVIDERS[provider]?.keyless;
   const baseUrl = resolveBaseUrl(provider, agent.model.baseUrl);
   const mode = getSetting('runtime_mode', 'auto');
+
+  if (signal?.aborted) throw abortError('cancelled before start');
 
   if (agent.injectError && consumeInjectError(agent.agentId)) {
     const err = new Error(`Rate limit exceeded for ${provider}/${agent.model.modelName} (injected for demo)`);
@@ -49,11 +74,16 @@ export async function runAgentTurn(agent, { message, context = {}, phase = 'dele
 
   try {
     const result = useReal
-      ? await realTurnWithFallback(agent, { message, context, phase, childResults, key })
-      : await simulatedTurn(agent, { message, context, phase, childResults });
+      ? await realTurnWithFallback(agent, { message, context, phase, childResults, key, provider, model, signal })
+      : await simulatedTurn(agent, { message, context, phase, childResults, signal });
     recordSuccess(provider);
     return result;
   } catch (e) {
+    // An operator pause/swap is not a provider fault — keep the breaker clean.
+    // Key on signal.aborted (the fact we cancelled) rather than the thrown
+    // value's shape, so recordFailure is never reached for an operator cancel
+    // even if undici rejects with something isAbort() wouldn't recognise.
+    if (signal?.aborted || isAbort(e)) throw abortError('paused or provider swapped mid-turn');
     recordFailure(provider, e);
     throw e;
   }
@@ -61,16 +91,31 @@ export async function runAgentTurn(agent, { message, context = {}, phase = 'dele
 
 /** Try the configured model first, then the semantic-alias fallback chain (same context). */
 async function realTurnWithFallback(agent, opts) {
-  const chain = [agent.model.modelName, ...aliasFallbackModels(agent.modelAlias, agent.model.modelName)];
+  const primary = { provider: opts.provider, model: opts.model, baseUrl: agent.model.baseUrl, key: opts.key };
+  const semantic = aliasFallbackModels(agent.modelAlias, primary.model).map(model => ({ ...primary, model }));
+  const configured = hermesFallbackProviders().map(item => ({
+    provider: item.provider || primary.provider,
+    model: item.model,
+    baseUrl: item.base_url || item.baseUrl || '',
+    key: item.api_key || '',
+  })).filter(item => item.model);
+  const seen = new Set();
+  const chain = [primary, ...semantic, ...configured].filter(item => {
+    const id = `${item.provider}/${item.model}/${item.baseUrl}`;
+    if (seen.has(id)) return false;
+    seen.add(id); return true;
+  });
   let lastErr = null;
   for (let i = 0; i < chain.length; i++) {
     try {
-      const result = await realTurn(agent, { ...opts, modelName: chain[i] });
-      result.engine = i === 0 ? 'live' : `live·fallback→${chain[i]}`;
+      const candidate = chain[i];
+      const key = candidate.key || resolveKey(candidate.provider, candidate.provider === agent.model.provider ? agent.model.apiKey : '');
+      const result = await realTurn(agent, { ...opts, modelName: candidate.model, provider: candidate.provider, baseUrl: candidate.baseUrl, key });
+      result.engine = i === 0 ? 'live' : `live·fallback→${candidate.provider}/${candidate.model}`;
       if (i > 0) {
         emit('fallback', {
-          agentId: agent.agentId, provider: agent.model.provider,
-          from: chain[0], to: chain[i], attempt: i,
+          agentId: agent.agentId, provider: candidate.provider,
+          from: `${chain[0].provider}/${chain[0].model}`, to: `${candidate.provider}/${candidate.model}`, attempt: i,
           reason: String(lastErr?.message || '').slice(0, 160),
           timestamp: new Date().toISOString(),
         });
@@ -78,6 +123,10 @@ async function realTurnWithFallback(agent, opts) {
       return result;
     } catch (e) {
       lastErr = e;
+      // Operator cancelled (pause / provider swap) — do not burn the fallback
+      // chain. Key on signal.aborted, not the thrown shape: a cancel is defined
+      // by our own abort, whatever undici rejected the in-flight fetch with.
+      if (opts.signal?.aborted || isAbort(e)) throw e;
       // Auth failures won't be fixed by another model — stop walking the chain
       if (e.status === 401 || e.status === 403) break;
     }
@@ -87,16 +136,19 @@ async function realTurnWithFallback(agent, opts) {
 
 // ── Real LLM path ────────────────────────────────────────────────────────────
 
-async function realTurn(agent, { message, context, phase, childResults, key, modelName }) {
-  const provider = agent.model.provider;
+async function realTurn(agent, { message, context, phase, childResults, key, modelName, provider: providerOverride, baseUrl: baseUrlOverride, signal = null }) {
+  const provider = providerOverride || agent.model.provider;
   const model = modelName || agent.model.modelName;
-  const base = resolveBaseUrl(provider, agent.model.baseUrl).replace(/\/$/, '');
+  const base = resolveBaseUrl(provider, baseUrlOverride || (provider === agent.model.provider ? agent.model.baseUrl : '')).replace(/\/$/, '');
   const sys = buildSystemPrompt(agent, phase);
   const user = buildUserMessage(agent, { message, context, phase, childResults });
+  // Network-level rejections become recoverable errors (see networkError); HTTP
+  // status errors and aborts pass through untouched.
+  const doFetch = (url, opts) => fetch(url, opts).catch(e => { throw networkError(e, provider); });
 
   let text = ''; let tokens = 0;
   if (PROVIDERS[provider]?.auth === 'anthropic') {
-    const res = await fetch(`${base}/messages`, {
+    const res = await doFetch(`${base}/messages`, {
       method: 'POST',
       headers: { ...authHeaders(provider, key), 'content-type': 'application/json' },
       body: JSON.stringify({
@@ -104,7 +156,7 @@ async function realTurn(agent, { message, context, phase, childResults, key, mod
         system: sys, messages: [{ role: 'user', content: user }],
         temperature: agent.model.temperature,
       }),
-      signal: AbortSignal.timeout(config.queue.timeout),
+      signal: turnSignal(signal),
     });
     trackRateLimit(provider, res.headers, agent.agentId);
     if (!res.ok) throw await httpError(res, provider);
@@ -112,7 +164,7 @@ async function realTurn(agent, { message, context, phase, childResults, key, mod
     text = body.content?.[0]?.text ?? '';
     tokens = (body.usage?.input_tokens ?? 0) + (body.usage?.output_tokens ?? 0);
   } else {
-    const res = await fetch(`${base}/chat/completions`, {
+    const res = await doFetch(`${base}/chat/completions`, {
       method: 'POST',
       headers: { ...authHeaders(provider, key), 'content-type': 'application/json' },
       body: JSON.stringify({
@@ -120,7 +172,7 @@ async function realTurn(agent, { message, context, phase, childResults, key, mod
         temperature: agent.model.temperature,
         messages: [{ role: 'system', content: sys }, { role: 'user', content: user }],
       }),
-      signal: AbortSignal.timeout(config.queue.timeout),
+      signal: turnSignal(signal),
     });
     trackRateLimit(provider, res.headers, agent.agentId);
     if (!res.ok) throw await httpError(res, provider);
@@ -139,6 +191,24 @@ async function httpError(res, provider) {
   err.status = res.status;
   err.recoverable = res.status === 429 || res.status >= 500;
   return err;
+}
+
+/**
+ * A fetch rejection (DNS failure, ECONNREFUSED, ECONNRESET, socket hang-up,
+ * request timeout) is a transient network fault — at least as retryable as a
+ * 5xx. Tag it recoverable (and status-less, so it is NOT treated as a 429) so
+ * the orchestrator auto-retries it instead of failing the hop outright. This is
+ * what "graceful failure recovery for network issues" requires. Operator aborts
+ * are handled earlier and skipped here so a cancel never looks like a fault.
+ */
+function networkError(e, provider) {
+  if (e && e.status === undefined && !isAbort(e)) {
+    e.recoverable = true;
+    if (!/network error/.test(String(e.message || ''))) {
+      e.message = `${provider} network error: ${e.message || e}`;
+    }
+  }
+  return e;
 }
 
 function buildSystemPrompt(agent, phase) {
@@ -174,7 +244,12 @@ function parseAgentJSON(text, agent) {
 
 // ── Simulation path ──────────────────────────────────────────────────────────
 
-const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+/** Cancellable sleep so a paused agent stops mid-simulation too. */
+const sleep = (ms, signal = null) => new Promise((resolve, reject) => {
+  if (signal?.aborted) return reject(abortError('cancelled before start'));
+  const id = setTimeout(resolve, ms);
+  signal?.addEventListener('abort', () => { clearTimeout(id); reject(abortError('cancelled mid-turn')); }, { once: true });
+});
 const simQuota = {}; // provider → remaining (simulated pool)
 
 function simulateQuotaDrain(provider, agentId, spike = false) {
@@ -187,8 +262,8 @@ function simulateQuotaDrain(provider, agentId, spike = false) {
   }, agentId);
 }
 
-async function simulatedTurn(agent, { message, context, phase, childResults }) {
-  await sleep(800 + Math.random() * 1800);
+async function simulatedTurn(agent, { message, context, phase, childResults, signal = null }) {
+  await sleep(800 + Math.random() * 1800, signal);
   simulateQuotaDrain(agent.model.provider, agent.agentId);
   const tokens = 180 + Math.floor(Math.random() * 900);
 
@@ -264,6 +339,10 @@ function reconstructFor(from, to, message) {
 function leafReply(agent, message) {
   const id = agent.agentId;
   const task = message.length > 90 ? message.slice(0, 90) + '…' : message;
+  // Reflect this agent's ACTUAL workspace on THIS node, never a baked-in path —
+  // resolvedWorkspace is the local mapping, workspace the registry-recorded one.
+  const ws = agent.validation?.resolvedWorkspace || agent.validation?.workspace || agent.context?.workspace || '';
+  const wsAt = ws ? ` di workspace ${ws}` : '';
   const canned = [
     [/research/, `Riset selesai untuk "${task}". 3 sumber primer terverifikasi, 2 tren relevan teridentifikasi, klaim disimpan dengan evidence + confidence 0.86. Rekomendasi angle terlampir.`],
     [/extract/, `Ekstraksi selesai: konten sumber diambil utuh (teks + metadata + timestamp), tanpa interpolasi. Transkrip tersedia sebagai artifact dengan provenance lengkap.`],
@@ -275,14 +354,14 @@ function leafReply(agent, message) {
     [/analytics/, `Analisis performa: engagement +12% WoW, CTR stabil. 1 learning proposal disusun untuk siklus berikutnya (append ke learning.jsonl).`],
     [/account-monitor/, `Monitoring: 4 notifikasi terkumpul → 2 event terstruktur di-emit ke event-router. Tidak ada anomali keamanan.`],
     [/event-router/, `Event tervalidasi terhadap schema, dirouting deterministik: TECHNICAL → cto-executive, MARKETING → cmo-executive. Persisted ke events.jsonl (idempotent).`],
-    [/frontend/, `Implementasi frontend selesai di workspace /home/dev/intent: komponen + test hijau. PR siap review technical-qa; tidak ada deploy tanpa approval.`],
-    [/backend/, `Backend/data task selesai di /home/dev/cif-work: skema dimigrasi (dengan approval), unit test pass, pipeline terverifikasi idempotent.`],
+    [/frontend/, `Implementasi frontend selesai${wsAt}: komponen + test hijau. PR siap review technical-qa; tidak ada deploy tanpa approval.`],
+    [/backend/, `Backend/data task selesai${wsAt}: skema dimigrasi (dengan approval), unit test pass, pipeline terverifikasi idempotent.`],
     [/infra|security/, `Audit infra/security selesai: tidak ada port exposure baru, observability OK. 2 rekomendasi hardening diajukan — butuh approval production_change.`],
     [/technical-qa|dev/, `QA engineering selesai: regression suite pass 100%, benchmark stabil. 1 bug minor dilaporkan dengan repro; tidak memblokir release.`],
     [/cfo|finance/, `Analisis keuangan: proyeksi biaya task ini dalam budget, runway tidak terdampak. Skenario best/base/worst disusun; spend butuh approval.`],
   ];
   const hit = canned.find(([re]) => re.test(id));
-  return hit ? hit[1] : `${agent.name} menyelesaikan tugas untuk "${task}" — hasil, provenance, dan confidence dilampirkan sebagai artifact.`;
+  return hit ? hit[1] : `${agent.name} menyelesaikan tugas untuk "${task}"${wsAt} — hasil, provenance, dan confidence dilampirkan sebagai artifact.`;
 }
 
 function synthReply(agent, message, childResults) {

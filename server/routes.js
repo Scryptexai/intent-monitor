@@ -1,20 +1,33 @@
 import express from 'express';
 import { db, getSetting, setSetting } from './db.js';
 import { config } from './config.js';
-import { listAgents, getAgent, updateAgentConfig, setAgentStatus } from './agents.js';
+import { listAgents, listOperationalAgents, getAgent, updateAgentConfig, setAgentStatus, clearDashboardOverride } from './agents.js';
 import { PROVIDERS, listModels, testConnection, rateLimits, resolveKey, resolveBaseUrl, healthPeek, endpointHealthy } from './providers.js';
 import { allBreakers } from './circuitBreaker.js';
 import {
   startThread, listThreads, getThread, agentThread,
-  queueDepth, queueItems, retryHop, retryAgent, skipHop, resumeAgent, enqueue,
+  queueDepth, queueItems, retryHop, retryAgent, skipHop,
+  pauseAgent, resumeAgent, cancelInflight, jobContext, enqueue,
 } from './orchestrator.js';
 import { telegramStatus, configureTelegram } from './telegram.js';
 import { recentEvents, emit } from './events.js';
 import { syncCompany, companyOverview, companyState, testGateway, companyDoc, COMPANY } from './company.js';
+import { discoverRuntimeInventory, fetchProviderModels } from './discovery.js';
 
 export const router = express.Router();
 
 const maskKey = (k) => (k ? `${k.slice(0, 4)}••••${k.slice(-4)}` : '');
+
+/**
+ * The UI prefills the key field with a masked value, so a plain save echoes it
+ * back. Writing that literal would corrupt the credential — but silently
+ * skipping it on a PROVIDER SWITCH left the previous provider's key in place,
+ * and resolveKey() prefers the agent key, so the new endpoint was called with
+ * the old provider's credential and returned 401. Detect the mask here, and
+ * clear the key explicitly when the provider actually changes.
+ */
+const MASKED_RE = /^.{2,4}••••/;
+const isMasked = (v) => typeof v === 'string' && MASKED_RE.test(v);
 
 const lastDelegationsStmt = () => db.prepare('SELECT to_agent FROM hops WHERE from_agent = ? ORDER BY created_at DESC LIMIT 8');
 
@@ -43,6 +56,8 @@ function publicAgent(a) {
     engine,
     simulated: engine.startsWith('sim'),
     lastDelegations: delegs,
+    source: a.source || 'unknown',
+    context: a.context,
   };
 }
 
@@ -52,7 +67,19 @@ const wrap = (fn) => (req, res) => Promise.resolve(fn(req, res)).catch(e => {
 
 // ── Agents ───────────────────────────────────────────────────────────────────
 
-router.get('/api/agents', wrap((req, res) => res.json(listAgents().map(publicAgent))));
+router.get('/api/agents', wrap((req, res) => {
+  const source = req.query.source || null;
+  const view = req.query.view || 'operational';
+  const allowed = new Set(['local', 'hermes-profile', 'registry']);
+  if (source && !allowed.has(source)) return res.status(400).json({ error: 'source must be local|hermes-profile|registry' });
+  const agents = view === 'all' ? listAgents(source) : listOperationalAgents().filter(a => !source || a.source === source);
+  res.json(agents.map(publicAgent));
+}));
+
+router.get('/api/agents/sources', wrap((req, res) => {
+  const rows = db.prepare('SELECT source, COUNT(*) count FROM agents GROUP BY source ORDER BY source').all();
+  res.json({ sources: rows, total: rows.reduce((n, r) => n + r.count, 0) });
+}));
 
 router.get('/api/agents/:id', wrap((req, res) => {
   const a = getAgent(req.params.id);
@@ -66,20 +93,94 @@ router.put('/api/agents/:id/model', wrap((req, res) => {
   res.json(publicAgent(a));
 }));
 
-router.put('/api/agents/:id/provider', wrap((req, res) => {
-  const { provider, baseUrl, apiKey, modelName } = req.body;
+/**
+ * Provider hot-swap — pause → swap → (validate) → resume, atomically.
+ *
+ * Job state is never touched: pausing cancels the in-flight turn, which returns
+ * its hop to the queue with context intact, so the swap can never land halfway
+ * through a job. Config is re-read per hop by runAgentTurn, so the next hop
+ * picks up the new provider with no agent re-initialisation needed.
+ *
+ * Body: { provider, modelName, baseUrl?, apiKey?, validate?: boolean }
+ * 409 + validation details when validate:true and the new provider fails.
+ */
+router.put('/api/agents/:id/provider', wrap(async (req, res) => {
+  const { provider, baseUrl, apiKey, modelName, validate = false } = req.body || {};
   if (provider && !PROVIDERS[provider]) return res.status(400).json({ error: `Unknown provider "${provider}"` });
+  const before = getAgent(req.params.id);
+  if (!before) return res.status(404).json({ error: 'Agent not found' });
+
+  const providerChanged = !!provider && provider !== before.model.provider;
+  const suppliedKey = apiKey !== undefined && !isMasked(apiKey);
+
   const patch = { provider, modelName };
   if (baseUrl !== undefined) patch.baseUrl = baseUrl;
-  if (apiKey !== undefined && !/^.{2,4}••••/.test(apiKey)) patch.apiKey = apiKey; // ignore masked round-trips
-  const a = updateAgentConfig(req.params.id, patch);
-  res.json(publicAgent(a));
+  if (suppliedKey) patch.apiKey = apiKey;
+  else if (providerChanged) patch.apiKey = '';        // never inherit the old provider's key
+  if (providerChanged && baseUrl === undefined) patch.baseUrl = ''; // nor its endpoint
+
+  // ── Barrier: stop work before mutating the credential/endpoint ──
+  const wasPaused = before.paused;
+  const needsBarrier = providerChanged || suppliedKey || baseUrl !== undefined;
+  let cancelledInflight = false;
+  if (needsBarrier && !wasPaused) {
+    cancelledInflight = cancelInflight(req.params.id, 'provider hot-swap');
+    updateAgentConfig(req.params.id, { paused: true });
+  }
+
+  updateAgentConfig(req.params.id, patch);
+
+  let validation = null;
+  if (validate) {
+    const a = getAgent(req.params.id);
+    validation = await testConnection({
+      provider: a.model.provider, modelName: a.model.modelName,
+      baseUrl: a.model.baseUrl, apiKey: a.model.apiKey,
+    });
+  }
+
+  // Restore the prior lifecycle state — but stay paused if validation failed,
+  // so the agent never picks up work against a provider we know is broken.
+  const failedValidation = !!(validate && validation && !validation.ok);
+  const keepPaused = wasPaused || failedValidation;
+  if (!keepPaused) resumeAgent(req.params.id);
+  else if (!wasPaused) setAgentStatus(req.params.id, 'paused', '⏸ paused — provider validation failed');
+
+  const updated = getAgent(req.params.id);
+  res.status(failedValidation ? 409 : 200).json({
+    ...publicAgent(updated),
+    swap: {
+      providerChanged,
+      from: before.model.provider,
+      to: updated.model.provider,
+      staleKeyCleared: providerChanged && !suppliedKey && !!before.model.apiKey,
+      cancelledInflight,
+      jobPreserved: true,
+      paused: keepPaused,
+      validation,
+    },
+  });
 }));
 
 router.put('/api/agents/:id/config', wrap((req, res) => {
   const { systemPrompt, name, injectError } = req.body;
   const a = updateAgentConfig(req.params.id, { systemPrompt, name, injectError });
   res.json(publicAgent(a));
+}));
+
+router.post('/api/agents/:id/discovery-reset', wrap((req, res) => {
+  const a = clearDashboardOverride(req.params.id);
+  if (!a) return res.status(404).json({ error: 'Agent not found' });
+  res.json(publicAgent(a));
+}));
+
+router.post('/api/agents/:id/override', wrap((req, res) => {
+  const a = getAgent(req.params.id);
+  if (!a) return res.status(404).json({ error: 'Agent not found' });
+  const { provider, modelName, baseUrl, apiKey } = req.body || {};
+  if (provider && !PROVIDERS[provider]) return res.status(400).json({ error: `Unknown provider "${provider}"` });
+  const updated = updateAgentConfig(req.params.id, { provider, modelName, baseUrl, apiKey });
+  res.json(publicAgent(updated));
 }));
 
 router.post('/api/agents/:id/test', wrap(async (req, res) => {
@@ -98,6 +199,56 @@ router.get('/api/agents/:id/thread', wrap((req, res) => res.json(agentThread(req
 router.get('/api/agents/:id/queue', wrap((req, res) => res.json({ agentId: req.params.id, depth: queueDepth(req.params.id), items: queueItems(req.params.id) })));
 router.post('/api/agents/:id/retry', wrap((req, res) => res.json(retryAgent(req.params.id))));
 
+/**
+ * Lightweight lifecycle probe — cheap enough to poll, unlike GET /:id which
+ * runs delegation lookups and key resolution for the full agent card.
+ */
+router.get('/api/agents/:id/status', wrap((req, res) => {
+  const a = getAgent(req.params.id);
+  if (!a) return res.status(404).json({ error: 'Agent not found' });
+  const jc = jobContext(req.params.id);
+  res.json({
+    agentId: a.agentId,
+    name: a.name,
+    status: a.status,
+    paused: a.paused,
+    currentTask: a.currentTask,
+    engine: effectiveEngine(a),
+    model: { provider: a.model.provider, modelName: a.model.modelName, apiKeySet: !!resolveKey(a.model.provider, a.model.apiKey) },
+    queueDepth: jc.queueDepth,
+    busy: jc.busy,
+    cancellable: jc.cancellable,
+    activeHopId: jc.activeHop?.hopId || null,
+    operational: a.operational !== 0,
+    source: a.source,
+    nodeId: jc.nodeId,
+    lastActive: a.metrics.lastActive,
+    checkedAt: new Date().toISOString(),
+  });
+}));
+
+/**
+ * Resumable job state for this agent — what survives a pause, a provider
+ * hot-swap, or a process restart. Assembled from persisted hops; nothing extra
+ * is stored to make it work.
+ */
+router.get('/api/agents/:id/job/context', wrap((req, res) => {
+  const a = getAgent(req.params.id);
+  if (!a) return res.status(404).json({ error: 'Agent not found' });
+  const jc = jobContext(req.params.id);
+  res.json({
+    ...jc,
+    model: {
+      provider: a.model.provider, modelName: a.model.modelName,
+      baseUrl: a.model.baseUrl, modelAlias: a.modelAlias,
+      apiKeySet: !!resolveKey(a.model.provider, a.model.apiKey),
+    },
+    paused: a.paused,
+    status: a.status,
+    discovery: a.context || {},
+  });
+}));
+
 // Per-agent log: persisted events involving this agent + recent hops
 router.get('/api/agents/:id/logs', wrap((req, res) => {
   const id = req.params.id;
@@ -111,9 +262,12 @@ router.get('/api/agents/:id/logs', wrap((req, res) => {
 
 router.get('/api/mode', wrap(async (req, res) => {
   const mode = getSetting('runtime_mode', 'auto');
-  // opportunistically refresh gateway health so the UI reflects reality
-  const gw = PROVIDERS.hermes;
-  if (gw?.baseUrl) endpointHealthy(gw.baseUrl).catch(() => {});
+  // Opportunistically refresh health for every keyless gateway so the UI
+  // reflects reality. (This used to read PROVIDERS.hermes, which nothing ever
+  // registered — so it was a no-op and gateway agents always showed SIM.)
+  for (const [id, p] of Object.entries(PROVIDERS)) {
+    if (p?.keyless && p.baseUrl) endpointHealthy(p.baseUrl).catch(() => {});
+  }
   res.json({ mode, modes: ['auto', 'live', 'sim'] });
 }));
 
@@ -125,16 +279,19 @@ router.post('/api/mode', wrap((req, res) => {
   res.json({ mode });
 }));
 
+/**
+ * Pause: barrier + cancel the in-flight turn. The cancelled hop returns to the
+ * front of its queue with context intact, so no job state is lost — this is the
+ * first half of the pause → swap → resume contract.
+ */
 router.post('/api/agents/:id/pause', wrap((req, res) => {
-  updateAgentConfig(req.params.id, { paused: true });
-  setAgentStatus(req.params.id, 'paused');
-  res.json(publicAgent(getAgent(req.params.id)));
+  const result = pauseAgent(req.params.id, { reason: req.body?.reason || 'paused by operator' });
+  res.json({ ...publicAgent(getAgent(req.params.id)), pause: result });
 }));
 
 router.post('/api/agents/:id/resume', wrap((req, res) => {
-  updateAgentConfig(req.params.id, { paused: false });
-  resumeAgent(req.params.id);
-  res.json(publicAgent(getAgent(req.params.id)));
+  const result = resumeAgent(req.params.id);
+  res.json({ ...publicAgent(getAgent(req.params.id)), resume: result });
 }));
 
 // ── Threads / delegation audit ───────────────────────────────────────────────
@@ -214,11 +371,16 @@ router.get('/api/metrics', wrap((req, res) => {
 
 router.get('/api/events', wrap((req, res) => res.json(recentEvents(Number(req.query.limit) || 100))));
 
+router.get('/api/discovery', wrap((req, res) => res.json(discoverRuntimeInventory())));
+router.post('/api/discovery/provider-models', wrap(async (req, res) => {
+  res.json(await fetchProviderModels({ baseUrl: req.body?.baseUrl, apiKey: req.body?.apiKey || '' }));
+}));
+
 // ── Intent Company OS (github.com/Scryptexai/intent-company @ master) ───────
 
 router.get('/api/company', wrap((req, res) => res.json(companyOverview())));
 router.post('/api/company/sync', wrap(async (req, res) => {
-  const adopt = req.body?.adopt !== false;
+  const adopt = req.body?.adopt === true;
   res.json(await syncCompany({ adopt }));
 }));
 router.get('/api/company/state', wrap((req, res) => res.json(companyState())));

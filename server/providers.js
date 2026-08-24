@@ -1,21 +1,73 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import YAML from 'yaml';
-import { ROOT, config } from './config.js';
+import { ROOT, config, log } from './config.js';
 import { emit } from './events.js';
+import { hermesProviderConfig, hermesGatewayApiKey, hermesLocalGatewayUrl } from './hermesConfig.js';
 
 const registryFile = path.join(ROOT, 'agents', 'shared', 'providers.yaml');
 export const PROVIDERS = YAML.parse(fs.readFileSync(registryFile, 'utf8')).providers;
 
-/** Effective API key for a provider: agent-level key > env key. */
+/**
+ * Register the local Hermes gateway as a first-class provider.
+ *
+ * Why this exists: the roster adopted from the company registry stores
+ * provider = 'hermes' (company.js), and routes/runtime branch on
+ * PROVIDERS[provider]?.keyless — but nothing ever created that entry. The
+ * result was a provider id with no baseUrl (every registry agent unable to
+ * call anything) and a keyless-live path that could never be reached.
+ *
+ * The gateway is local and normally needs no credential, so it is registered
+ * keyless: `auto` mode can go live on a health check instead of silently
+ * falling back to simulation. A key is still used when one is available.
+ */
+export function registerHermesProvider() {
+  let cfg = { model: '', baseUrl: '', apiMode: 'chat_completions' };
+  try { cfg = hermesProviderConfig(); } catch { /* hermes CLI absent — stay unregistered */ }
+  const baseUrl = cfg.baseUrl || hermesLocalGatewayUrl() || process.env.HERMES_GATEWAY_URL || '';
+  if (!baseUrl) return null;
+  const apiKey = hermesGatewayApiKey() || cfg.apiKey || '';
+  PROVIDERS.hermes = {
+    label: 'Hermes local gateway',
+    baseUrl,
+    auth: 'bearer',
+    keyless: true,
+    envKey: 'HERMES_GATEWAY_API_KEY',
+    apiKey,
+    apiMode: cfg.apiMode || 'chat_completions',
+    models: cfg.model ? [{ id: cfg.model, kind: 'llm' }] : [],
+  };
+  log('info', `Provider "hermes" registered → ${baseUrl} (key: ${apiKey ? 'yes' : 'none, keyless'})`);
+  return PROVIDERS.hermes;
+}
+
+registerHermesProvider();
+
+/** Providers that need no API key to be considered live (local gateways). */
+export const isKeyless = (provider) => !!PROVIDERS[provider]?.keyless;
+
+/** Effective API key for a provider: agent-level key > env key > provider config. */
 export function resolveKey(provider, agentKey = '') {
   if (agentKey) return agentKey;
+  if (provider === 'custom' || provider === 'hermes') {
+    const p = PROVIDERS[provider];
+    if (p?.apiKey) return p.apiKey;
+    try { return hermesProviderConfig().apiKey || config.envKeys[provider] || ''; } catch { /* fall through */ }
+  }
+  // Check dynamically registered provider config (e.g., hermes gateway)
+  const p = PROVIDERS[provider];
+  if (p?.apiKey) return p.apiKey;
   return config.envKeys[provider] || '';
 }
 
 export function resolveBaseUrl(provider, agentBaseUrl = '') {
   if (agentBaseUrl) return agentBaseUrl;
-  return PROVIDERS[provider]?.baseUrl || '';
+  const registered = PROVIDERS[provider]?.baseUrl;
+  if (registered) return registered;
+  if (provider === 'custom' || provider === 'hermes') {
+    try { return hermesProviderConfig().baseUrl || ''; } catch { return ''; }
+  }
+  return '';
 }
 
 export function authHeaders(provider, apiKey) {
@@ -102,7 +154,7 @@ export async function listModels(provider, { apiKey = '', baseUrl = '', kind = n
   const url = resolveBaseUrl(provider, baseUrl);
   let models = (p.models || []).map(m => ({ ...m, source: 'catalog' }));
 
-  if (key && url) {
+  if ((key || p.keyless) && url) {
     try {
       const res = await fetch(`${url.replace(/\/$/, '')}/models`, {
         headers: authHeaders(provider, key),
@@ -146,7 +198,7 @@ export async function testConnection({ provider, modelName, baseUrl, apiKey }) {
 
   if (!url) { result.message = 'No Base URL configured.'; return result; }
 
-  if (!key) {
+  if (!key && !PROVIDERS[provider]?.keyless) {
     result.simulated = true;
     result.ok = true;
     result.checks = { baseUrlReachable: true, apiKeyValid: false, modelAvailable: true };

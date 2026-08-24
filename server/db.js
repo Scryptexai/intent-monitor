@@ -89,9 +89,23 @@ db.exec(`
 for (const sql of [
   "ALTER TABLE agents ADD COLUMN model_alias TEXT DEFAULT ''",
   "ALTER TABLE hops ADD COLUMN engine TEXT DEFAULT ''",
+  "ALTER TABLE agents ADD COLUMN context_json TEXT DEFAULT '{}'",
+  "ALTER TABLE agents ADD COLUMN source TEXT DEFAULT 'local'",
+  "ALTER TABLE agents ADD COLUMN dashboard_override INTEGER DEFAULT 0",
+  "ALTER TABLE agents ADD COLUMN operational INTEGER DEFAULT 1",
+  "ALTER TABLE agents ADD COLUMN validation_json TEXT DEFAULT '{}'",
+  // Durable queue: the hops table is the source of truth for "what runs next",
+  // so a restart can rebuild the in-memory queues instead of stranding work.
+  "ALTER TABLE hops ADD COLUMN phase TEXT DEFAULT ''",
+  "ALTER TABLE hops ADD COLUMN claimed_by TEXT DEFAULT ''",
+  "ALTER TABLE hops ADD COLUMN lease_at TEXT",
+  // Multi-machine: which node owns/executes this agent ('' = this node).
+  "ALTER TABLE agents ADD COLUMN node_id TEXT DEFAULT ''",
 ]) {
   try { db.exec(sql); } catch { /* column exists */ }
 }
+
+db.exec(`CREATE INDEX IF NOT EXISTS idx_hops_recovery ON hops(status, to_agent)`);
 
 export const getSetting = (key, fallback = null) => {
   const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(key);
@@ -101,3 +115,10 @@ export const getSetting = (key, fallback = null) => {
 export const setSetting = (key, value) => {
   db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, String(value));
 };
+
+// RUNTIME_MODE is documented in .env.example but every reader takes the mode
+// from the settings table, so the variable had no effect. Seed it once so a
+// fresh install honours the env; later dashboard changes still win and persist.
+if (['auto', 'live', 'sim'].includes(process.env.RUNTIME_MODE) && getSetting('runtime_mode') === null) {
+  setSetting('runtime_mode', process.env.RUNTIME_MODE);
+}

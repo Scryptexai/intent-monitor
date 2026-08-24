@@ -67,6 +67,23 @@ async function loadAgents() {
   state.agentNames = Object.fromEntries(state.agents.map(a => [a.agentId, `${a.emoji} ${a.name}`]));
   state.agentNames.user = '👤 User';
   renderOrgChart();
+  renderDashboardSummary();
+}
+
+function renderDashboardSummary() {
+  const counts = state.agents.reduce((m, a) => { m[a.status] = (m[a.status] || 0) + 1; return m; }, {});
+  const queued = state.agents.reduce((n, a) => n + (a.queueDepth || 0), 0);
+  const el = $('#dashboard-summary');
+  if (!el) return;
+  const cards = [
+    ['Agents', state.agents.length, 'all'], ['Running', counts.running || 0, 'running'],
+    ['Idle', counts.idle || 0, 'idle'], ['Queued / delegated', queued, 'queue'],
+    ['Errors / limits', (counts.error || 0) + (counts.api_limit || 0), 'error'],
+  ];
+  el.innerHTML = cards.map(([label, value, cls]) => `<button class="summary-card ${cls}" data-filter="${cls}"><span>${label}</span><b>${value}</b></button>`).join('');
+  $$('.summary-card', el).forEach(b => b.addEventListener('click', () => {
+    $$('.agent-card').forEach(card => { card.hidden = b.dataset.filter !== 'all' && b.dataset.filter !== 'queue' && !card.classList.contains(`st-${b.dataset.filter}`); });
+  }));
 }
 async function loadThreads() {
   state.threads = await api('/api/threads');
@@ -82,7 +99,7 @@ async function loadProviders() {
   state.providers = await api('/api/providers');
 }
 
-// ─────────────────────────────────────────────── org chart
+// ─────────────────────────────────────────────── org chart (Pyramid)
 function agentCard(a) {
   const m = stMeta(a.status);
   const q = a.queueDepth || 0;
@@ -92,9 +109,11 @@ function agentCard(a) {
       ? '<span class="eng-tag eng-auto">◍ AUTO</span>'
       : `<span class="eng-tag eng-sim" title="${esc(a.engine)}">SIM</span>`;
   const delegs = (a.lastDelegations || []).filter(d => d !== a.agentId);
-  return `<div class="agent-card st-${a.status}" data-agent="${a.agentId}">
+  const roleIcon = { founder: '👑', ceo: '🧭', cto: '🛠️', cmo: '📣', cfo: '💰', specialist: '🎯', worker: '⚙️', monitor: '👁️', control_plane: '🔀' };
+  const roleBadge = roleIcon[a.role] ? `<span class="role-badge" title="${a.role}">${roleIcon[a.role]}</span>` : '';
+  return `<div class="agent-card st-${a.status}" data-agent="${a.agentId}" data-role="${a.role}" data-depth="${a._depth||0}">
     <div class="ac-head">
-      <span class="ac-name">${a.emoji} ${esc(a.name)} ${engineBadge}</span>
+      <span class="ac-name">${roleBadge}${a.emoji} ${esc(a.name)} ${engineBadge}</span>
       <span class="pill ${m.cls}">${m.icon} ${m.label}</span>
     </div>
     <div class="ac-meta">
@@ -105,27 +124,35 @@ function agentCard(a) {
       <span>${ago(a.metrics.lastActive)}</span>
     </div>
     ${a.currentTask ? `<div class="ac-task ${a.status === 'error' || a.status === 'api_limit' ? 'err' : ''}">${esc(a.currentTask)}</div>` : ''}
-    ${delegs.length ? `<div class="ac-delegs">↳ delegasi terakhir: ${delegs.map(d => `<b>${esc((state.agentNames[d] || d).replace(/^\S+ /, ''))}</b>`).join(', ')}</div>` : ''}
+    ${delegs.length ? `<div class="ac-delegs">↳ ${delegs.map(d => `<b>${esc((state.agentNames[d] || d).replace(/^\S+ /, ''))}</b>`).join(', ')}</div>` : ''}
   </div>`;
 }
 
 function renderOrgChart() {
-  // Tier agents by hierarchy depth (works for any adopted roster)
   const byId = Object.fromEntries(state.agents.map(a => [a.agentId, a]));
   const depth = (a, seen = new Set()) => {
     if (!a.parentId || !byId[a.parentId] || seen.has(a.agentId)) return 0;
     seen.add(a.agentId);
     return depth(byId[a.parentId], seen) + 1;
   };
-  const tiers = [];
-  for (const a of state.agents) {
-    const d = Math.min(depth(a), 3);
-    (tiers[d] ||= []).push(a);
-  }
-  const cls = [1, 1, 2, 3];
-  $('#org-chart').innerHTML = '<svg id="org-lines" class="org-lines"></svg>' + tiers.filter(Boolean).map((tier, i) =>
-    `<div class="org-tier tier-${cls[i] ?? 3}">${tier.map(agentCard).join('')}</div>`
-  ).join('');
+  // Compute depth & sort within tier by role priority
+  const roleOrder = { founder: 0, ceo: 1, cto: 2, cmo: 3, cfo: 4, specialist: 5, worker: 6, monitor: 7, control_plane: 8 };
+  const agentsWithDepth = state.agents.map(a => ({ ...a, _depth: Math.min(depth(a), 3) }));
+  agentsWithDepth.sort((x, y) => (roleOrder[x.role] || 9) - (roleOrder[y.role] || 9));
+
+  const tiers = [[], [], [], []];
+  for (const a of agentsWithDepth) tiers[a._depth].push(a);
+
+  // Pyramid layout: tier 0 (1), tier 1 (2-4), tier 2 (4-8), tier 3 (8+)
+  $('#org-chart').innerHTML = `
+    <svg id="org-lines" class="org-lines"></svg>
+    <div class="pyramid">
+      <div class="pyr-level pyr-0">${tiers[0].map(agentCard).join('')}</div>
+      <div class="pyr-level pyr-1">${tiers[1].map(agentCard).join('')}</div>
+      <div class="pyr-level pyr-2">${tiers[2].map(agentCard).join('')}</div>
+      <div class="pyr-level pyr-3">${tiers[3].map(agentCard).join('')}</div>
+    </div>
+  `;
   $$('#org-chart .agent-card').forEach(el =>
     el.addEventListener('click', () => openModal(el.dataset.agent)));
   requestAnimationFrame(drawOrgLines);
@@ -701,8 +728,8 @@ $('#btn-co-sync').addEventListener('click', async () => {
   const b = $('#btn-co-sync');
   b.disabled = true; b.textContent = '⏳ Syncing…';
   try {
-    const r = await api('/api/company/sync', { method: 'POST', body: JSON.stringify({ adopt: true }) });
-    toast(`Sync OK: ${r.fetched.length} file, ${r.agents} agent di registry, roster diadopsi (${r.adopted})`, 'ok');
+    const r = await api('/api/company/sync', { method: 'POST', body: JSON.stringify({ adopt: false }) });
+    toast(`Sync OK: ${r.fetched.length} file, ${r.agents} agent di registry. Roster diadopsi: tidak.`, 'ok');
     await Promise.all([loadCompany(), loadAgents()]);
   } catch (e) { toast(e.message, 'err'); }
   b.disabled = false; b.textContent = '⇅ Sync dari GitHub';

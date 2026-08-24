@@ -10,8 +10,9 @@ import { rateLimits } from './providers.js';
  */
 const breakers = {}; // provider → { state, failures, successes, openedAt, lastError }
 
-const WINDOW = 10;          // rolling sample size
-const FAIL_RATIO = 0.5;     // open when ≥50% of recent calls fail
+// Configurable (were hardcoded, which silently ignored CIRCUIT_BREAKER_* settings).
+const WINDOW = config.circuitBreaker.window;        // rolling sample size
+const FAIL_RATIO = config.circuitBreaker.failRatio; // open when this share of recent calls fail
 
 function get(provider) {
   if (!breakers[provider]) {

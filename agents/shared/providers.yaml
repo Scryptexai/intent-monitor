@@ -1,5 +1,16 @@
 # Shared provider registry — base URLs, auth styles, fallback model catalogs.
 providers:
+  hncsec:
+    label: HNCSEC
+    baseUrl: https://api.hncsec.co/v1
+    auth: bearer
+    envKey: HNCSEC_API_KEY
+    models:
+      - { id: DeepSeek-V4-Pro, kind: llm }
+      - { id: gpt-5.6-luna, kind: llm }
+      - { id: gpt-5.6-terra, kind: llm }
+      - { id: gpt-5.5, kind: llm }
+      - { id: gpt-5.4-mini, kind: llm }
   openai:
     label: OpenAI
     baseUrl: https://api.openai.com/v1

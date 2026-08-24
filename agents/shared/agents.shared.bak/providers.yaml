@@ -1,0 +1,61 @@
+# Shared provider registry — base URLs, auth styles, fallback model catalogs.
+providers:
+  openai:
+    label: OpenAI
+    baseUrl: https://api.openai.com/v1
+    auth: bearer
+    envKey: OPENAI_API_KEY
+    models:
+      - { id: gpt-4o, kind: llm }
+      - { id: gpt-4o-mini, kind: llm }
+      - { id: gpt-4.1, kind: llm }
+      - { id: o3-mini, kind: llm }
+      - { id: dall-e-3, kind: image }
+      - { id: tts-1, kind: tts }
+      - { id: text-embedding-3-large, kind: embedding }
+  anthropic:
+    label: Anthropic
+    baseUrl: https://api.anthropic.com/v1
+    auth: anthropic
+    envKey: ANTHROPIC_API_KEY
+    models:
+      - { id: claude-opus-4-20250514, kind: llm }
+      - { id: claude-sonnet-4-20250514, kind: llm }
+      - { id: claude-3-5-haiku-20241022, kind: llm }
+  qwen:
+    label: Qwen / DashScope
+    baseUrl: https://dashscope.aliyuncs.com/compatible-mode/v1
+    auth: bearer
+    envKey: QWEN_API_KEY
+    models:
+      - { id: qwen-max, kind: llm }
+      - { id: qwen-plus, kind: llm }
+      - { id: qwen-turbo, kind: llm }
+      - { id: qwen-vl-max, kind: llm }
+      - { id: text-embedding-v3, kind: embedding }
+  gemini:
+    label: Google Gemini
+    baseUrl: https://generativelanguage.googleapis.com/v1beta/openai
+    auth: bearer
+    envKey: GOOGLE_API_KEY
+    models:
+      - { id: gemini-2.5-pro, kind: llm }
+      - { id: gemini-2.5-flash, kind: llm }
+      - { id: gemini-2.0-flash, kind: llm }
+      - { id: text-embedding-004, kind: embedding }
+  grok:
+    label: Grok (xAI)
+    baseUrl: https://api.x.ai/v1
+    auth: bearer
+    envKey: GROK_API_KEY
+    models:
+      - { id: grok-4, kind: llm }
+      - { id: grok-3, kind: llm }
+      - { id: grok-3-mini, kind: llm }
+      - { id: grok-2-image, kind: image }
+  custom:
+    label: Custom (manual Base URL + API Key)
+    baseUrl: ""
+    auth: bearer
+    envKey: ""
+    models: []
