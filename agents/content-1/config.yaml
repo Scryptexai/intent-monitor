@@ -1,0 +1,11 @@
+agentId: content-1
+name: Content Agent
+role: content
+emoji: "✍️"
+parentId: cmo-1
+subAgents: []
+model:
+  provider: openai
+  modelName: gpt-4o-mini
+  temperature: 0.9
+  maxTokens: 4096

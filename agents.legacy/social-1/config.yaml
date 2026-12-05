@@ -1,0 +1,11 @@
+agentId: social-1
+name: Social Agent
+role: social
+emoji: "📱"
+parentId: cmo-1
+subAgents: []
+model:
+  provider: grok
+  modelName: grok-3
+  temperature: 0.9
+  maxTokens: 4096

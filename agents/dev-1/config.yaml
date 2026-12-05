@@ -1,0 +1,11 @@
+agentId: dev-1
+name: Dev Agent 1
+role: dev
+emoji: "🏗️"
+parentId: cto-1
+subAgents: []
+model:
+  provider: openai
+  modelName: gpt-4o
+  temperature: 0.3
+  maxTokens: 4096

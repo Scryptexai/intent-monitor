@@ -1,0 +1,11 @@
+agentId: cmo-1
+name: CMO Agent
+role: cmo
+emoji: "📣"
+parentId: ceo-1
+subAgents: [content-1, social-1]
+model:
+  provider: qwen
+  modelName: qwen-max
+  temperature: 0.8
+  maxTokens: 4096

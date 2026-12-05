@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>INTENT — Agent Control Center</title>
+<link rel="stylesheet" href="styles.css">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎯</text></svg>">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="brand-icon">🎯</span>
+    <div>
+      <h1>INTENT <span class="brand-sub">Agent Control Center</span></h1>
+      <div class="sysline">
+        <span id="sys-status" class="pill pill-ok">● All Systems Online</span>
+        <span id="ws-status" class="pill pill-dim">WS: connecting…</span>
+        <span id="tg-status" class="pill pill-dim">Telegram: —</span>
+      </div>
+    </div>
+  </div>
+  <div class="topbar-right">
+    <label class="mode-wrap">Engine
+      <select id="mode-select" title="auto: live bila kredensial/gateway tersedia · live: selalu real · sim: simulasi">
+        <option value="auto">AUTO</option>
+        <option value="live">LIVE</option>
+        <option value="sim">SIM</option>
+      </select>
+    </label>
+    <button id="btn-refresh" class="btn btn-ghost">⟳ Refresh</button>
+  </div>
+</header>
+
+<nav class="tabs">
+  <button class="tab active" data-tab="agents">Agents</button>
+  <button class="tab" data-tab="delegations">Delegations</button>
+  <button class="tab" data-tab="company">Company OS</button>
+  <button class="tab" data-tab="analytics">Analytics</button>
+  <button class="tab" data-tab="config">Config</button>
+</nav>
+
+<main>
+  <!-- ═══ AGENTS TAB ═══ -->
+  <section id="tab-agents" class="tab-panel active">
+    <div id="dashboard-summary" class="dashboard-summary"></div>
+    <div class="dashboard-note">Live overview · click an agent to inspect prompt, provider, queue, delegation history, and user actions.</div>
+    <div class="agents-layout">
+      <div class="org-col">
+        <h2 class="section-title">Organization Hierarchy</h2>
+        <div id="org-chart" class="org-chart"></div>
+      </div>
+      <aside class="feed-col">
+        <h2 class="section-title">⚡ Live Event Feed</h2>
+        <div id="event-feed" class="event-feed"></div>
+      </aside>
+    </div>
+  </section>
+
+  <!-- ═══ DELEGATIONS TAB ═══ -->
+  <section id="tab-delegations" class="tab-panel">
+    <div class="composer card">
+      <span class="composer-icon">👤</span>
+      <input id="msg-input" type="text" placeholder="Simulasikan pesan Telegram ke CEO Agent… (mis. 'Review proposal fitur X lalu siapkan campaign peluncuran')">
+      <button id="btn-send" class="btn btn-primary">Kirim ke CEO →</button>
+    </div>
+    <div class="deleg-layout">
+      <div class="thread-list-col">
+        <h2 class="section-title">Threads</h2>
+        <div id="thread-list" class="thread-list"></div>
+      </div>
+      <div class="thread-view-col">
+        <h2 class="section-title">Delegation Audit <span id="thread-view-title" class="dim"></span></h2>
+        <div id="thread-view" class="thread-view">
+          <div class="empty">Pilih thread untuk melihat audit delegasi per-hop.</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ═══ COMPANY OS TAB ═══ -->
+  <section id="tab-company" class="tab-panel">
+    <div class="card sync-bar">
+      <div>
+        <b>🏢 INTENT COMPANY OS</b>
+        <span id="co-repo" class="dim mono"></span>
+        <div id="co-sync-meta" class="dim" style="font-size:12px;margin-top:2px"></div>
+      </div>
+      <div class="row-gap">
+        <button id="btn-co-gateway" class="btn">📡 Test Gateway</button>
+        <button id="btn-co-sync" class="btn btn-primary">⇅ Sync dari GitHub</button>
+      </div>
+    </div>
+    <div id="co-gateway-result" class="test-result hidden" style="margin-bottom:14px"></div>
+    <div class="analytics-grid">
+      <div class="card span-2">
+        <h2 class="section-title">Job Board <span class="dim">(state/intent_os.db — workflow state machine)</span></h2>
+        <div id="co-jobs" class="kanban"></div>
+      </div>
+      <div class="card">
+        <h2 class="section-title">Agent Registry <span class="dim">(agents/registry.yaml)</span></h2>
+        <div id="co-registry" class="co-table"></div>
+      </div>
+      <div class="card">
+        <h2 class="section-title">Model Routing <span class="dim">(config/model-routing.yaml)</span></h2>
+        <div id="co-routing"></div>
+      </div>
+      <div class="card">
+        <h2 class="section-title">Approval Gates</h2>
+        <div id="co-approvals"></div>
+      </div>
+      <div class="card">
+        <h2 class="section-title">Event Stream <span class="dim">(state/events.jsonl)</span></h2>
+        <div id="co-events" class="co-events"></div>
+      </div>
+      <div class="card span-2">
+        <h2 class="section-title">Artifacts &amp; Claims</h2>
+        <div id="co-artifacts"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ═══ ANALYTICS TAB ═══ -->
+  <section id="tab-analytics" class="tab-panel">
+    <div id="analytics-totals" class="totals-grid"></div>
+    <div class="analytics-grid">
+      <div class="card">
+        <h2 class="section-title">API Limit Monitoring</h2>
+        <div id="quota-bars"></div>
+      </div>
+      <div class="card">
+        <h2 class="section-title">Circuit Breakers</h2>
+        <div id="breaker-list"></div>
+      </div>
+      <div class="card span-2">
+        <h2 class="section-title">Token Usage per Agent</h2>
+        <div id="token-bars"></div>
+      </div>
+      <div class="card span-2">
+        <h2 class="section-title">Hops — last 24h</h2>
+        <div id="hourly-chart" class="hourly-chart"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ═══ CONFIG TAB ═══ -->
+  <section id="tab-config" class="tab-panel">
+    <div class="config-grid">
+      <div class="card">
+        <h2 class="section-title">🤖 Telegram Bot</h2>
+        <div id="tg-info" class="tg-info"></div>
+        <label class="field"><span>Bot Token</span><input id="tg-token" type="password" placeholder="123456:ABC-DEF…"></label>
+        <label class="field"><span>Allowed User ID <em>(kosongkan = semua user)</em></span><input id="tg-user" type="text" placeholder="123456789"></label>
+        <div class="row-gap">
+          <button id="btn-tg-save" class="btn btn-primary">Save &amp; Connect</button>
+        </div>
+        <p class="hint">Bot menggunakan long-polling — tidak butuh webhook/public URL. Buat bot via <b>@BotFather</b>, tempel token di sini, lalu chat bot Anda: setiap pesan masuk ke CEO Agent dan hasil akhirnya dibalas otomatis.</p>
+      </div>
+      <div class="card">
+        <h2 class="section-title">🔌 Providers</h2>
+        <div id="provider-table"></div>
+        <p class="hint">Key dapat diisi per-agent (modal agent) atau via <code>.env</code>. Tanpa key, agent berjalan dalam <b>simulation mode</b> — seluruh pipeline tetap hidup untuk demo.</p>
+      </div>
+      <div class="card">
+        <h2 class="section-title">⚙️ Resilience Settings</h2>
+        <div id="resilience-info"></div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<!-- ═══ AGENT DETAIL MODAL ═══ -->
+<div id="modal-backdrop" class="modal-backdrop hidden">
+  <div class="modal">
+    <div class="modal-head">
+      <h2 id="modal-title">Agent</h2>
+      <div class="row-gap">
+        <span id="modal-status" class="pill"></span>
+        <button id="modal-close" class="btn btn-ghost">✕ Close</button>
+      </div>
+    </div>
+    <div class="modal-body">
+      <div class="modal-cols">
+        <div class="modal-col">
+          <h3>Model &amp; Provider</h3>
+          <label class="field"><span>Provider</span><select id="m-provider"></select></label>
+          <label class="field"><span>Model <span id="m-model-src" class="dim"></span></span>
+            <div class="row-gap"><select id="m-model"></select><input id="m-model-custom" type="text" placeholder="atau ketik manual" style="flex:1"></div>
+          </label>
+          <label class="field"><span>Base URL</span><input id="m-baseurl" type="text" placeholder="https://api.provider.com/v1"></label>
+          <label class="field"><span>API Key</span>
+            <div class="row-gap">
+              <input id="m-apikey" type="password" placeholder="(kosong = pakai env key / simulation)" style="flex:1">
+              <button id="m-showkey" class="btn btn-ghost btn-sm">Show</button>
+            </div>
+          </label>
+          <div class="row-gap">
+            <label class="field half"><span>Temperature</span><input id="m-temp" type="number" step="0.1" min="0" max="2"></label>
+            <label class="field half"><span>Max Tokens</span><input id="m-maxtok" type="number" step="1"></label>
+          </div>
+          <div class="row-gap">
+            <button id="m-save" class="btn btn-primary">💾 Save</button>
+            <button id="m-test" class="btn">🔍 Test Connection</button>
+          </div>
+          <div id="m-test-result" class="test-result hidden"></div>
+          <h3 style="margin-top:18px">Actions</h3>
+          <div class="row-gap wrap">
+            <button id="m-pause" class="btn">⏸ Pause</button>
+            <button id="m-retry" class="btn">🔁 Retry Errors</button>
+            <button id="m-chaos" class="btn btn-danger-ghost">💥 Inject Error (demo)</button>
+          </div>
+          <div id="m-queue" class="queue-box"></div>
+        </div>
+        <div class="modal-col">
+          <h3>Thread <span class="dim">(recent hops)</span></h3>
+          <div id="m-thread" class="m-thread"></div>
+          <h3>Logs <span class="dim">(event audit agent ini)</span></h3>
+          <div id="m-logs" class="m-thread"></div>
+          <h3>System Prompt</h3>
+          <textarea id="m-prompt" rows="7" spellcheck="false"></textarea>
+          <button id="m-save-prompt" class="btn btn-sm">Save Prompt</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>

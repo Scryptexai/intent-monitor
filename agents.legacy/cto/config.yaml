@@ -1,0 +1,11 @@
+agentId: cto-1
+name: CTO Agent
+role: cto
+emoji: "🛠️"
+parentId: ceo-1
+subAgents: [dev-1, dev-2]
+model:
+  provider: anthropic
+  modelName: claude-sonnet-4-20250514
+  temperature: 0.5
+  maxTokens: 4096
